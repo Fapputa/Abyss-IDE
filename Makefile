@@ -26,6 +26,8 @@ SRC     = gap_buf.c  \
           doc.c      \
           memscan.c  \
           memview.c  \
+          kcstore.c  \
+          keycfg.c   \
           dbg.c
 
 # Analyse statique ELF (F9) : nécessite capstone (pkg-config), sinon le
@@ -77,7 +79,7 @@ all: $(TARGET) lsc lsc-config
 $(TARGET): $(OBJ)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-%.o: %.c abyss.h imgdecode.h memscan.h elfload.h peload.h disasm.h disview.h
+%.o: %.c abyss.h imgdecode.h memscan.h elfload.h peload.h disasm.h disview.h kcstore.h
 	$(CC) $(CFLAGS) $(EXTRA_DEFS) -c -o $@ $<
 
 # debugger (F9): dbg.h is not in the list above

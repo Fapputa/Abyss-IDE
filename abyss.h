@@ -12,6 +12,11 @@
 #    define GCC_PRINTFLIKE(fmt, var) __attribute__((format(gnu_printf, fmt, var)))
 #  endif
 #endif
+/* wide-char API (cchar_t, mvwin_wch, getcchar...): curses.h only exposes it under
+ * _XOPEN_SOURCE_EXTENDED / _XOPEN_SOURCE>=500, which the build flags do not set */
+#ifndef NCURSES_WIDECHAR
+#  define NCURSES_WIDECHAR 1
+#endif
 #include <ncurses.h>
 #include <stdint.h>
 #include <stdbool.h>
@@ -245,6 +250,9 @@ void     hex_scroll_to_cursor(HexPane *h, int win_h);
 void     hex_search_ascii(HexPane *h, const char *query);
 void     hex_render(HexPane *h, WINDOW *win, int win_h, int win_w);
 bool     hex_handle_key(HexPane *h, int key, int win_h);
+/* mouse at (y, x) of the hex window: the cursor on the byte there (hex or
+ * ASCII column, which takes the focus); false when no byte is there */
+bool     hex_click(HexPane *h, int y, int x);
 void     hex_colors_init(void);
 
 typedef enum {
@@ -331,6 +339,7 @@ const HLMatch *hl_match_at(const HLCtx *h, size_t byte_off);
 void mem_ui_enter(void);
 void mem_ui_render(WINDOW *win, int h, int w);
 bool mem_ui_key(int key, int win_h);
+bool mem_ui_mouse(int y, int x, unsigned long bstate, int win_h);   /* see memview.c */
 void mem_ui_status(char *out, size_t sz);
 int  mem_ui_dialog(char *title, size_t tsz, char *fill, size_t fsz);   /* pending input */
 void mem_ui_dialog_done(int kind, const char *text);
@@ -457,6 +466,7 @@ bool        tbl_load_sqlite(TableView *tv, const char *path);
 bool        tbl_is_sqlite(const unsigned char *data, size_t len);
 bool        tbl_auto_ext(const char *path);
 void        tbl_render(TableView *tv, WINDOW *win, int win_h, int win_w);
+int         tbl_click(TableView *tv, int y, int x, int win_h, int win_w);   /* mouse, see table.c */
 bool        tbl_handle_key(TableView *tv, int key, int win_h);
 bool        tbl_search(TableView *tv, const char *query, bool forward);
 const char *tbl_cell(const TableView *tv, size_t row, int col);
@@ -619,6 +629,9 @@ typedef struct Pane {
     char       url_name[256];
 } Pane;
 
+/* Indentation unit: Tab, auto-indent and the soft-tab moves of pane.c use it. */
+#define INDENT_W 2
+
 Pane *pane_new(void);
 void  pane_free(Pane *p);
 void  pane_open_file(Pane *p, const char *path);
@@ -632,6 +645,9 @@ void  pane_delete_char(Pane *p);
 void  pane_delete_forward(Pane *p);
 void  pane_move_cursor(Pane *p, int dy, int dx);
 void  pane_move_to_line_col(Pane *p, size_t line, size_t col);
+/* mouse at (y, x) of the pane window (text view): the cursor goes to the
+ * character there; extend: the selection runs from the cursor of before */
+void  pane_click(Pane *p, int y, int x, bool extend);
 void  pane_scroll_to_cursor(Pane *p);
 void  pane_kill_line(Pane *p);
 void  pane_kill_whole_line(Pane *p);
@@ -727,6 +743,7 @@ typedef enum {
     MODE_DOC_SEARCH,
     MODE_MEM_INPUT,
     MODE_TABLE_EXPORT,
+    MODE_KEYCFG,          /* ^A: the shortcut settings (keycfg.c) */
 } EditorMode;
 
 typedef struct {
@@ -745,6 +762,8 @@ typedef struct {
     bool       out_visible;
     bool       out_focus;     /* keys go to the running program   */
     bool       out_follow;    /* panel sticks to the newest output */
+    bool       out_docked;    /* ^L: the console in its own column, always open */
+    WINDOW    *out_div;       /* the rule left of the docked console */
 
     WINDOW    *status_win;
     WINDOW    *title_win;
@@ -754,7 +773,6 @@ typedef struct {
     char       run_output[1<<16];
 
     bool       running;
-    bool       show_shortcuts;
 
     /* ^B ^B build-options menu */
     int        build_sel;
@@ -778,6 +796,19 @@ typedef struct {
 } Editor;
 
 extern Editor E;
+
+/* ^A: shortcut settings (keycfg.c). Every key of the normal mode goes
+ * through keycfg_translate(): the key the user chose for an action comes
+ * out as the action's default key, which the handlers test for; a default
+ * key whose action moved elsewhere comes out as 0 (ignored). */
+void        keycfg_init(void);
+bool        keycfg_bindable(int key);
+int         keycfg_translate(int key);
+int         keycfg_physical(int logical);      /* the key an action answers to now */
+const char *keycfg_key_name(int key, char *buf, size_t n);
+void        keycfg_open(void);
+void        keycfg_key(int key);
+void        keycfg_render(void);
 
 void editor_init(void);
 void editor_run(const char *initial_file);

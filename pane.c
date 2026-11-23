@@ -17,12 +17,6 @@ static int gb_decode_cp(const GapBuf *g, size_t pos, uint32_t *cp) {
     return utf8_decode(tmp, (size_t)n, cp);
 }
 
-static int gb_char_vis_width(const GapBuf *g, size_t pos) {
-    uint32_t cp; gb_decode_cp(g, pos, &cp);
-    if (cp == '\t') return 4; 
-    return utf8_cp_width(cp);
-}
-
 static size_t gb_next_cp(const GapBuf *g, size_t pos) {
     size_t len = gb_len(g);
     if (pos >= len) return 0;
@@ -141,24 +135,26 @@ bool pane_doc_enter(Pane *p) {
 extern char E_notify[256];
 
 void pane_open_file(Pane *p, const char *path) {
-    p->url[0] = p->url_name[0] = '\0';
     char resolved[4096];
-    if (realpath(path, resolved))
-        strncpy(p->filename, resolved, sizeof(p->filename)-1);
-    else
-        strncpy(p->filename, path, sizeof(p->filename)-1);
-    p->filename[sizeof(p->filename)-1] = '\0';
+    const char *name = realpath(path, resolved) ? resolved : path;
+    size_t nl = strlen(name);
+    if (nl >= sizeof p->filename) {        /* cut, it would be another file: refused */
+        snprintf(E_notify, sizeof E_notify, "Path too long (%zu bytes): not opened", nl);
+        return;
+    }
+    p->url[0] = p->url_name[0] = '\0';
+    memmove(p->filename, name, nl + 1);    /* path may be p->filename itself */
 
     
     E_notify[0] = '\0';
     bool can_read  = (access(p->filename, R_OK) == 0);
     bool can_write = (access(p->filename, W_OK) == 0);
     if (!can_read && !can_write)
-        snprintf(E_notify, sizeof E_notify, "Cannot read or write: %s", p->filename);
+        snprintf(E_notify, sizeof E_notify, "Cannot read or write: %.200s", p->filename);
     else if (!can_read)
-        snprintf(E_notify, sizeof E_notify, "Cannot read: %s", p->filename);
+        snprintf(E_notify, sizeof E_notify, "Cannot read: %.200s", p->filename);
     else if (!can_write)
-        snprintf(E_notify, sizeof E_notify, "Cannot write: %s (read-only)", p->filename);
+        snprintf(E_notify, sizeof E_notify, "Cannot write: %.200s (read-only)", p->filename);
 
     
     gb_free(p->buf); p->buf = gb_new(GAP_DEFAULT);
@@ -693,6 +689,26 @@ static bool py_opens_block(const GapBuf *g, size_t ls, size_t end) {
     return last == ':';
 }
 
+_Static_assert(INDENT_W >= 1 && INDENT_W <= 8, "spaces_w and the Tab key hold 8 spaces");
+static const char spaces_w[] = "        ";
+
+/* Soft tabs: in the leading spaces of a line, a move or a delete covers one
+ * INDENT_W step instead of one space. Returns the number of spaces the step
+ * covers (back: before the cursor, else after it), 0 when the cursor is not in
+ * leading spaces or the step would not be all spaces. */
+static size_t soft_tab_span(Pane *p, bool back) {
+    if (p->li->dirty) li_rebuild(p->li, p->buf);
+    size_t ls = li_line_start(p->li, p->cursor_line), blen = gb_len(p->buf);
+    if (p->cursor < ls) return 0;
+    for (size_t i = ls; i < p->cursor; i++) if (gb_at(p->buf, i) != ' ') return 0;
+    size_t col = p->cursor - ls;
+    if (back) return col ? (col % INDENT_W ? col % INDENT_W : INDENT_W) : 0;
+    size_t n = INDENT_W - col % INDENT_W;
+    if (p->cursor + n > blen) return 0;
+    for (size_t i = 0; i < n; i++) if (gb_at(p->buf, p->cursor + i) != ' ') return 0;
+    return n;
+}
+
 static void auto_indent_newline(Pane *p) {
     if (p->li->dirty) li_rebuild(p->li, p->buf);
     size_t ls = li_line_start(p->li, p->cursor_line);
@@ -724,23 +740,25 @@ static void auto_indent_newline(Pane *p) {
     char spaces[256] = {0}; memset(spaces, ' ', indent);
     pane_push_undo(p);
     if (prev_c == '{' && next_c == '}') {
-        size_t n = 1 + indent + 4 + 1 + indent;
+        size_t n = 1 + indent + INDENT_W + 1 + indent;
         char *ins = malloc(n+1); size_t pos = 0;
         ins[pos++] = '\n';
         memcpy(ins+pos, spaces, indent); pos += indent;
-        memcpy(ins+pos, "    ", 4);      pos += 4;
+        memset(ins+pos, ' ', INDENT_W);  pos += INDENT_W;
         ins[pos++] = '\n';
         memcpy(ins+pos, spaces, indent); pos += indent;
         ins[pos] = '\0';
         gb_insert_str(p->buf, p->cursor, ins, n);
-        p->cursor += 1 + indent + 4;
+        p->cursor += 1 + indent + INDENT_W;
         free(ins);
     } else {
         bool extra = (prev_c == '{') ||
                      (p->lang == LANG_PY && py_opens_block(p->buf, ls, p->cursor));
         gb_insert_char(p->buf, p->cursor, '\n'); p->cursor++;
         gb_insert_str(p->buf, p->cursor, spaces, indent); p->cursor += indent;
-        if (extra) { gb_insert_str(p->buf, p->cursor, "    ", 4); p->cursor += 4; }
+        if (extra) {
+            gb_insert_str(p->buf, p->cursor, spaces_w, INDENT_W); p->cursor += INDENT_W;
+        }
     }
     mark_dirty(p);
     li_rebuild(p->li, p->buf);
@@ -791,6 +809,8 @@ void pane_delete_char(Pane *p) {
     size_t blen = gb_len(p->buf);
     
     size_t back = gb_prev_cp(p->buf, p->cursor);
+    size_t soft = soft_tab_span(p, true);
+    if (soft > 1) back = soft;
     size_t prev_pos = p->cursor - back;
     char prev = gb_at(p->buf, prev_pos);
     const char *open = "{([\"'", *close = "})]\"'";
@@ -811,6 +831,8 @@ void pane_delete_forward(Pane *p) {
     pane_push_undo(p);
     size_t adv = gb_next_cp(p->buf, p->cursor);
     if (adv == 0) adv = 1;
+    size_t soft = soft_tab_span(p, false);
+    if (soft > 1) adv = soft;
     gb_delete(p->buf, p->cursor, adv);
     mark_dirty(p); li_rebuild(p->li, p->buf);
     cursor_update_line_col(p); p->preferred_col = p->cursor_col; pane_scroll_to_cursor(p);
@@ -834,6 +856,8 @@ void pane_move_cursor(Pane *p, int dy, int dx) {
     }
     if (dx > 0) {
         size_t adv = gb_next_cp(p->buf, p->cursor);
+        size_t soft = soft_tab_span(p, false);
+        if (soft > 1) adv = soft;
         if (adv > 0) p->cursor += adv;
         cursor_update_line_col(p);
         p->preferred_col = p->cursor_col;
@@ -841,6 +865,8 @@ void pane_move_cursor(Pane *p, int dy, int dx) {
         return;
     } else if (dx < 0) {
         size_t back = gb_prev_cp(p->buf, p->cursor);
+        size_t soft = soft_tab_span(p, true);
+        if (soft > 1) back = soft;
         if (back > 0) p->cursor -= back;
         cursor_update_line_col(p);
         p->preferred_col = p->cursor_col;
@@ -848,6 +874,25 @@ void pane_move_cursor(Pane *p, int dy, int dx) {
         return;
     }
     cursor_update_line_col(p); p->preferred_col = p->cursor_col; pane_scroll_to_cursor(p);
+}
+
+void pane_click(Pane *p, int y, int x, bool extend) {
+    if (p->li->dirty) li_rebuild(p->li, p->buf);
+    size_t nl = li_line_count(p->li);
+    int gutter = p->show_line_numbers ? 6 : 0;       /* as pane_render draws it */
+    size_t line = p->scroll_line + (size_t)(y > 0 ? y : 0);
+    if (line >= nl) line = nl ? nl - 1 : 0;
+    size_t ls = li_line_start(p->li, line);
+    size_t le = line + 1 < nl ? li_line_start(p->li, line + 1) - 1 : gb_len(p->buf);
+    size_t vis = (size_t)(x > gutter ? x - gutter : 0) + p->scroll_col;
+    if (extend) {
+        if (!p->sel_active) { p->sel_active = true; p->sel_anchor = p->cursor; }
+    } else p->sel_active = false;
+    p->cursor = ls + vis_col_to_byte_offset(p->buf, ls, le >= ls ? le - ls : 0, vis);
+    if (extend && p->cursor == p->sel_anchor) p->sel_active = false;
+    cursor_update_line_col(p);
+    p->preferred_col = p->cursor_col;
+    pane_scroll_to_cursor(p);
 }
 
 void pane_move_to_line_col(Pane *p, size_t line, size_t col) {

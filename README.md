@@ -115,6 +115,16 @@ the bottom:
 
 Interpreted files (Python, shell, JS, PHP) are simply run.
 
+Each file keeps the output of its last run. `Ctrl + X` (with no text selected)
+opens the console of the file you are looking at: its live console, typed into,
+while its program runs, its last output otherwise. `Ctrl + X` again hides it; a
+program left running in the background gets its console back the same way.
+`Ctrl + L` opens the console in its own column of the split (empty before the
+first run), where it stays open: `Enter` and the end of the program no longer close it, `^B`
+runs there, `Ctrl + X` moves the keys between the editor and the program, and
+`Ctrl + L` typed in the console puts it back at the bottom. Once the console is
+there, `Ctrl + L` splits the pane as usual.
+
 When it finishes, the compile and run times are shown in the status bar and at
 the end of the output pane (`-- compile 412 ms | run 1.27 s --`). A failed
 compilation reports only its compile time; a nonzero exit code is appended.
@@ -173,6 +183,7 @@ abyss main.c
 | `Ctrl + Z` | Undo |
 | `Ctrl + Y` | Redo |
 | `Ctrl + B` | Compile and run the current file |
+| `Ctrl + X` | Cut the selection; with no selection, show / hide the console of the current file's program (as in VS Code) |
 | `Ctrl + B` `Ctrl + B` (or `F5`) | Build-flags menu for compiled languages |
 | `Ctrl + N` | Split screen view |
 | `Ctrl + K` | Delete current line |
@@ -184,6 +195,23 @@ abyss main.c
 | `F6` | Table view (CSV, JSON, SQL, SQLite...) |
 | `F8` | Memory editor (scan and change a running program's variables) |
 | `F9` | Static analysis of an ELF (x86-64, x86) or PE (x64, x86) .exe / .dll binary, debugger (Linux ELF) |
+| `Ctrl + A` | Shortcut settings: change any of the keys above (see below) |
+
+### Shortcut settings (`Ctrl + A`)
+
+`Ctrl + A` opens the list of every shortcut of the editor, with its current key and
+its default. `Enter` on a row, then the new key, gives it to that action (`Ctrl` + a
+letter, or `F1`-`F12`); an action that already had that key takes the old one, so
+two actions never share a key. `Del` puts one row back to its default, `R` all of
+them, `s` saves, `Esc` closes.
+
+The settings are saved **inside the `abyss` executable itself**: no configuration
+file anywhere. Saving rewrites the program file with its settings block patched
+(Linux: a copy beside it renamed over it; Windows: `abyss.exe` renamed to
+`abyss.exe.old`, removed at the next start). The folder of the executable must be
+writable (`~/bin` is; `/usr/local/bin` needs root). Reinstalling the program brings
+the defaults back. Dialogs and menus keep their own keys.
+
 
 ### Indentation
 

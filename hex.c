@@ -47,9 +47,9 @@ bool hex_load(HexPane *h, const char *path) {
         if (m != MAP_FAILED) { memcpy(h->data, m, sz); munmap(m, sz); h->data_len = sz; }
     }
     close(fd);
-    char resolved[4096];
-    strncpy(h->filename, realpath(path, resolved) ? resolved : path,
-            sizeof(h->filename) - 1);
+    char resolved[4096];                    /* open() took path: < 4096 bytes, never cut */
+    const char *name = realpath(path, resolved) ? resolved : path;
+    if (name != h->filename) snprintf(h->filename, sizeof h->filename, "%s", name);
     h->cursor = 0; h->nibble = 0;
     h->focus  = HEX_FOCUS_HEX; h->scroll_row = 0; h->modified = false;
     return true;
@@ -187,6 +187,28 @@ void hex_render(HexPane *h, WINDOW *win, int win_h, int win_w) {
         wclrtoeol(win);
     }
     wnoutrefresh(win);
+}
+
+/* columns as hex_render draws a row: " %07zx  " (10), then byte b at
+ * 10 + 3b (+1 from the 9th on), " |", the ASCII column at 61 + b */
+bool hex_click(HexPane *h, int y, int x) {
+    if (!h || y < 1 || !h->data_len) return false;
+    size_t rs = (h->scroll_row + (size_t)(y - 1)) * HEX_BYTES_PER_ROW;
+    if (rs >= h->data_len) return false;
+    int b = -1;
+    HexFocus f = HEX_FOCUS_HEX;
+    int ax = 10 + 3 * HEX_BYTES_PER_ROW + 1 + 2;
+    if (x >= ax && x < ax + HEX_BYTES_PER_ROW) { b = x - ax; f = HEX_FOCUS_ASCII; }
+    else if (x >= 10 && x < ax - 2) {
+        int c = x - 10;
+        if (c >= 3 * 8) c--;                         /* the gap after the 8th byte */
+        if (c >= 0 && c % 3 < 2) b = c / 3;          /* not the space after a byte */
+    }
+    if (b < 0 || b >= HEX_BYTES_PER_ROW || rs + (size_t)b >= h->data_len) return false;
+    h->cursor = rs + (size_t)b;
+    h->focus  = f;
+    h->nibble = 0;
+    return true;
 }
 
 static void hex_move(HexPane *h, int dy, int dx, int win_h) {

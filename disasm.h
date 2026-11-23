@@ -1,13 +1,76 @@
-/* Static disassembly engine for the F9 view (capstone, x86-64, read-only).
+/* Static disassembly engine for the F9 view (capstone, x86-64 and
+ * x86-32, read-only).
+ *
+ * x86-32 (ElfFile.arch ELF_ARCH_X86_32): capstone runs in 32-bit mode.
+ * Same seeds and recursive descent. A few registers are followed along
+ * each path (values from mov / lea / add / sub / pop, the return address
+ * of a get-pc thunk `mov r, [esp]; ret` or of `call $+5; pop r`), so that
+ * `call / jmp [abs32]` and `[GOT base + disp]` get their slot as target
+ * (imports through the GOT, no-return names). `main` is the last value
+ * pushed before the call to __libc_start_main: `push imm32` (non-PIE),
+ * `push [ebx + main@GOT]` (the slot read with its relocation, PIE), or a
+ * pushed `lea r, [ebx + X]` (static PIE: __wrap_main, whose `jmp main` is
+ * followed); it must be executable and pass the FN_CODEPTR checks. In a
+ * non-PIE executable, `push imm32`, `mov r32, imm32` and `lea r, [abs32]`
+ * whose value lies in executable code are code pointers (FN_CODEPTR, same
+ * checks as a lea target). `call $+5` is not a call to a function. The
+ * prologue and tail-call scans use the 32-bit patterns. Strong: endbr32,
+ * push ebp; mov ebp, esp, the stack realignment `lea r, [esp + d8]; and
+ * esp, -N` (main, AVX code), the PIC entry `call <get-pc thunk>; add r,
+ * imm32` (or `call $+5; pop r; add`) unless right after a push / mov
+ * ebp, esp / sub or and esp. Weak, 16-aligned after padding only: push
+ * ebp / ebx / esi / edi or sub esp, imm, and the first instructions
+ * (up to a branch, at most 8) must read none of ebx, esi, edi, ebp other
+ * than to save it (pushed before being written, ebp first) until an
+ * `and esp`, and the path probed must not jump into the middle of code
+ * already decoded (a switch case jumping back into its function: 32-bit
+ * jump tables are not read, their cases stay in the gaps).
+ *
+ * x86-32 relocations: the Elf32_Rel tables (.rel.dyn, .rel.plt, any
+ * allocated SHT_REL section; without a section table DT_REL and DT_JMPREL)
+ * are read here, elfload keeping only RELATIVE words and imports: the
+ * implicit addend A is the word at r_offset, S the .dynsym value of a
+ * defined symbol. RELATIVE (A), R_386_32 (S + A), GLOB_DAT / JMP_SLOT (S)
+ * and GOTOFF (S + A) give the word a slot will hold; those landing in
+ * executable code are code pointers in data (vtables, callback tables,
+ * init / fini arrays, `fp = func` in a PIE or shared object), checked as
+ * described under "Code pointers in data" (4-byte runs) and taken as
+ * FN_CODEPTR. An R_386_PC32 / PLT32 on the rel32 of a call / jmp / jcc
+ * (text relocation of a non-PIC shared object) gives it its real target
+ * S + A + 4. GOTPC (the GOT base), imports and other types give nothing.
+ * The raw words of a non-PIE executable are not read in 32-bit.
+ *
+ * x86-32 GOT base: a register is an address when it comes from the pc
+ * (get-pc thunk `mov r, [esp]; ret` found by its bytes, stripped or not,
+ * or `call $+5; pop r`) or from a relocated word, plus or minus constants.
+ * When it holds the GOT base (DT_PLTGOT, else .got.plt; any address
+ * outside the code when neither exists), `lea r, [base + X@GOTOFF]` and
+ * the relocated word read by `mov / push / call / jmp [base + X@GOT]` are
+ * code pointers (FN_CODEPTR, codeptr_ok) when they lie in executable code;
+ * `push [ebx + main@GOT]` before __libc_start_main reads its slot the
+ * same way. The registers holding the GOT base are carried across direct
+ * jmp / jcc to the blocks not walked yet (those all the jumps seen so far
+ * agree on, at most 2^20 targets). Not followed: a GOT base reloaded from
+ * the stack.
+ *
+ * x86-32 PLT: the stubs elfload maps from the .plt* sections are kept;
+ * the R_386_JMP_SLOT slots left without a stub (no section table, or a
+ * JMP_SLOT on a symbol the file defines: a self call through the PLT)
+ * get one from a `jmp [slot]` (ff 25, non-PIC) / `jmp [ebx + slot - GOT]`
+ * (ff a3, PIC), after endbr32 (.plt.sec, 16-aligned, the slot's lazy
+ * word pointing to an `endbr32; push` entry) or not (followed by the lazy
+ * `push imm32; jmp rel32`, or the lazy word is the stub + 6), in the
+ * .plt* sections, or in every executable mapping without a section
+ * table. A stub is named after the import, or the defined symbol, + @plt.
  *
  * Recursive descent from the entry point, the function symbols, the
  * constructors / destructors (DT_INIT, .init_array...) and the PLT stubs:
  * direct calls start new functions, direct jmp/jcc are followed, ret,
  * indirect jmp, hlt/ud2/int3 and `call` to a no-return function (exit,
  * abort, __stack_chk_fail...) end the path. `main` is taken from the
- * `rdi` argument of the call to __libc_start_main. Code nothing points
- * to is then looked for in the gaps with prologue patterns (endbr64,
- * push rbp; mov rbp, rsp...).
+ * `rdi` argument of the call to __libc_start_main (x86-64). Code nothing
+ * points to is then looked for in the gaps with prologue patterns
+ * (endbr64, push rbp; mov rbp, rsp...).
  *
  * Code pointers: a `lea reg, [rip+X]` whose X lies in executable code
  * (a callback given to qsort / signal / pthread_create...) makes X a
@@ -17,7 +80,8 @@
  *
  * Code pointers in data (callback tables, vtables, `fp = func`): the
  * relocated words of a PIE / shared object (RELATIVE, RELR: the addend
- * is the target), or the 8-aligned words of .data, .data.rel.ro, .rodata
+ * is the target; x86-32: see "x86-32 relocations"), or (x86-64) the
+ * 8-aligned words of .data, .data.rel.ro, .rodata
  * and .init_array of a non-PIE executable (its non-executable mappings
  * when there is no section table; import GOT slots are skipped). A
  * target must lie in executable code (with a section table: an
@@ -27,12 +91,14 @@
  * sign: strong (16-byte alignment, endbr64 / push rbp; mov rbp, rsp) or,
  * for a relocated word only (a raw word may be an integer), weak
  * (padding or the end of a decoded path just before it). A run of
- * consecutive code pointers is a table of functions when 3/4 of its
- * entries show such a sign, and its entries need none of their own;
+ * consecutive code pointers (8 bytes apart, 4 in 32-bit) is a table of
+ * functions when 3/4 of its entries show such a sign, and its entries
+ * need none of their own;
  * otherwise (likely a switch table) the run gives nothing. A run read
  * by a decoded indexed jump (`jmp [r+i*8]`, or `mov r2, [r+i*8]` then
  * `jmp r2`, r from `lea [rip+X]` / `mov r, X`) is a switch table and is
- * skipped. Accepted targets become FN_DATAPTR functions, explored at
+ * skipped. Accepted targets become FN_DATAPTR functions (FN_CODEPTR in
+ * 32-bit), explored at
  * once, lone pointers first, after the lea code pointers and before the
  * prologue scan. One is dropped at the end if code decoded later reads
  * its table by such a jump or falls through into it (its instructions
@@ -89,7 +155,26 @@
  * its own. DisFunc.cold / cold_size give the longest run of a function's
  * instructions outside [addr, addr + size).
  *
- * Not done yet: `mov reg, imm` code pointers outside rdi, exception
+ * PE files (see elfload.h, peload.h): the .pdata function starts are
+ * seeds too (FN_PDATA), the TLS callbacks (PE32 and PE32+) are the
+ * ctors, an import thunk is named after its import and its IAT slot
+ * "dll!name"; `main` is the first direct call after the CRT has fetched
+ * argc / argv / envp (__p___argc, _get_initial_narrow_environment,
+ * __p___initenv...). PE32+ .pdata (pe_pdata, checked): a function entry
+ * gives its function the exact size EndAddress - BeginAddress; a chained
+ * entry (fragment) is queued as code, never a function: its code goes to
+ * the root function of its chain (by flow, else attached to it), so it
+ * is that function's .cold part (an int3 / nop run past the end is not).
+ * No guessed start (call, code pointer, prologue, tail call) is taken
+ * inside a .pdata range other than at a function entry: such an address
+ * is queued as code. Then, once the seeds are walked and before the code
+ * pointers and the guesses: the language handlers of UNWIND_INFO (x64)
+ * and the SafeSEH handlers of the load config (x86) as FN_SEH, the CFG
+ * function table entries as FN_GUARD, each one checked like a lea target
+ * (codeptr_ok). The reliable kinds rank before FN_CALL (a guess never
+ * replaces them, nor does dataptr_recheck drop them).
+ *
+ * Not done yet: `mov reg, imm` code pointers outside rdi (x86-64), exception
  * landing pads (found by the prologue scan as functions of their own:
  * .eh_frame is not read).
  *
@@ -131,11 +216,18 @@ typedef struct {
 } DisInsn;
 
 /* where a function name comes from, best first */
-enum { FN_SYMTAB, FN_DYNSYM, FN_PLT, FN_ENTRY, FN_MAIN, FN_CTOR, FN_CALL,
+enum { FN_SYMTAB, FN_DYNSYM, FN_PLT, FN_ENTRY, FN_MAIN, FN_CTOR,
+       FN_PDATA,                   /* PE: start in the .pdata table       */
+       FN_CALL,
        FN_CODEPTR,                 /* address taken by lea [rip+X]       */
        FN_DATAPTR,                 /* code pointer stored in data (less
                                       sure than FN_CODEPTR)              */
-       FN_PROLOGUE };
+       FN_PROLOGUE,
+       /* PE, from the exception / load config tables (added last to keep
+        * the numbers above; ranked after FN_PDATA, before FN_CALL) */
+       FN_SEH,                     /* exception handler: UNWIND_INFO
+                                      (x64), SafeSEH table (x86)          */
+       FN_GUARD };                 /* CFG function table (GuardCF)       */
 
 typedef struct {
     uint64_t addr, size;           /* size: from the symbol, else extent  */
@@ -180,6 +272,9 @@ long da_func_containing(const Disasm *d, uint64_t addr);
 /* name for an address: function, import (by PLT stub or GOT slot), or
  * symbol (+offset); NULL when none */
 const char *da_name_for(const Disasm *d, uint64_t addr, char *buf, size_t sz);
+/* the printable C string at va (not in code), quoted and escaped, as the
+ * comments of da_format show it; false: none */
+bool da_string_at(const Disasm *d, uint64_t va, char *out, size_t osz);
 
 /* Text of instruction i: mnemonic, operands (branch targets replaced by
  * their names) and a comment (target name, string, pointed data...). */
@@ -210,7 +305,8 @@ typedef struct {
     bool     has_disp;
 } DisLine;
 
-/* capstone x86-64, Intel syntax, instruction details on.
+/* capstone x86, Intel syntax, instruction details on: 32-bit mode when
+ * d->elf.arch is ELF_ARCH_X86_32 (load d->elf first), else 64-bit.
  * Only d->cs and d->att are touched. */
 bool da_open(Disasm *d, char *err, size_t esz);
 void da_close(Disasm *d);                 /* safe twice / when not open */

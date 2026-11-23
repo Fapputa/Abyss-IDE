@@ -243,6 +243,10 @@ static void keep_visible(int sel, int *scroll, int rows) {
 
 /* ─── Process list screen ──────────────────────────────────────── */
 
+/* where the last draw put the lists, for the mouse (rows of the window):
+ * the processes, or the results and the saved addresses (n: rows) */
+static struct { int proc_y, proc_n, res_y, res_n, list_y, list_n; } G;
+
 static void render_picker(WINDOW *win, int h, int w) {
     bar(win, 0, w, HEX_CP_HEADER, A_BOLD, " MEMORY  ·  pick a process");
     char line[300];
@@ -255,6 +259,7 @@ static void render_picker(WINDOW *win, int h, int w) {
     int n = visible_procs(idx, 4096);
     if (M.psel >= n) M.psel = n ? n - 1 : 0;
     int top = 3, rows = h - top - 1;
+    G.proc_y = top; G.proc_n = rows;
     wattron(win, COLOR_PAIR(COLOR_PAIR_KEYWORD) | A_BOLD);
     put_clip(win, 2, 0, "   PID      MEMORY  NAME", w);
     wattroff(win, COLOR_PAIR(COLOR_PAIR_KEYWORD) | A_BOLD);
@@ -576,6 +581,7 @@ static void render_scanner(WINDOW *win, int h, int w) {
     put_clip(win, top, 0, line, w);
     wattroff(win, COLOR_PAIR(COLOR_PAIR_KEYWORD) | A_BOLD);
     int rrows = res_rows - 1;
+    G.res_y = top + 1; G.res_n = rrows; G.list_n = 0;
     if (M.rsel >= (int)M.res.n) M.rsel = M.res.n ? (int)M.res.n - 1 : 0;
     keep_visible(M.rsel, &M.rscroll, rrows);
     int len = res_len();
@@ -612,6 +618,7 @@ static void render_scanner(WINDOW *win, int h, int w) {
         snprintf(line, sizeof line, " Saved addresses (%d)   Enter: edit  f: freeze  v: pin value  h: history  r: rename  d: delete", M.nlist);
         bar(win, y0, w, COLOR_PAIR_STATUS, 0, line);
         int lr = list_rows - 1;
+        G.list_y = y0 + 1; G.list_n = lr;
         keep_visible(M.lsel, &M.lscroll, lr);
         for (int r = 0; r < lr && M.lscroll + r < M.nlist; r++) {
             MemEntry *e = &M.list[M.lscroll + r];
@@ -765,7 +772,6 @@ static bool scanner_key(int key, int win_h) {
     if (M.focus == 1 && M.nlist == 0) M.focus = 0;
     int *sel = M.focus ? &M.lsel : &M.rsel;
     int count = M.focus ? M.nlist : (int)M.res.n;
-    char a[32];
 
     switch (key) {
         case KEY_UP:    if (*sel > 0) (*sel)--; return true;
@@ -795,8 +801,7 @@ static bool scanner_key(int key, int win_h) {
             return true;
         }
         case 'g': case 'G':
-            fmt_addr(M.hex_addr, a, sizeof a);
-            ask(MD_GOTO, "Go to address (hex)", M.hex_addr ? a : "");
+            ask(MD_GOTO, "Go to address (hex)", "");
             M.hist = false;
             return true;
         default: break;
@@ -893,6 +898,43 @@ static bool scanner_key(int key, int win_h) {
 bool mem_ui_key(int key, int win_h) {
     if (M.picking || (!mem_attached() && !M.ended)) { M.picking = true; return picker_key(key); }
     return scanner_key(key, win_h);
+}
+
+/* Mouse at (y, x) of the window, on the lists of the last draw: the wheel
+ * moves the selection of the list under it, a click selects a row (and
+ * gives its list the focus), a click on the row already selected is Enter
+ * on it. false: nothing there (the key help, the hex view...). */
+bool mem_ui_mouse(int y, int x, unsigned long bstate, int win_h) {
+    (void)x;
+    int wheel = bstate & BUTTON4_PRESSED ? -3 : 0;
+#ifdef BUTTON5_PRESSED
+    if (bstate & BUTTON5_PRESSED) wheel = 3;
+#endif
+    bool click = bstate & BUTTON1_PRESSED;
+    if (!wheel && !click) return false;
+    int *sel, scroll, n, top, rows, focus = -1;
+    int idx[4096];
+    if (M.picking || (!mem_attached() && !M.ended)) {
+        sel = &M.psel; scroll = M.pscroll; n = visible_procs(idx, 4096); top = G.proc_y; rows = G.proc_n;
+    } else if (G.list_n && y >= G.list_y && y < G.list_y + G.list_n) {
+        sel = &M.lsel; scroll = M.lscroll; n = M.nlist; top = G.list_y; rows = G.list_n; focus = 1;
+    } else {
+        sel = &M.rsel; scroll = M.rscroll; n = (int)M.res.n; top = G.res_y; rows = G.res_n; focus = 0;
+    }
+    if (y < top || y >= top + rows) return false;
+    if (wheel) {
+        *sel += wheel;
+        if (*sel >= n) *sel = n - 1;
+        if (*sel < 0) *sel = 0;
+        return true;
+    }
+    int r = scroll + (y - top);
+    if (r >= n) return false;
+    bool again = r == *sel && (focus < 0 || M.focus == focus);
+    *sel = r;
+    if (focus >= 0) M.focus = focus;                 /* as Tab does */
+    if (again) mem_ui_key('\n', win_h);
+    return true;
 }
 
 int mem_ui_dialog(char *title, size_t tsz, char *fill, size_t fsz) {

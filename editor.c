@@ -95,6 +95,8 @@ static void hl_spinner_tick(size_t done, size_t total) {
     wrefresh(E.title_win);
 }
 static void layout_windows(void);
+static bool out_live(void);
+static const char *out_name(void);
 static void force_full_dirty(void);
 
 /* Moves and resizes a window for a new layout. mvwin() refuses a spot
@@ -121,7 +123,7 @@ static void layout_windows(void) {
 
     int title_h  = 1;
     int status_h = 1;
-    int out_h    = E.out_visible ? (rows / 3) : 0;
+    int out_h    = (E.out_visible && !E.out_docked) ? (rows / 3) : 0;
     int edit_h   = rows - title_h - status_h - out_h;
     if (edit_h < 1) edit_h = 1;
 
@@ -159,7 +161,21 @@ static void layout_windows(void) {
     if (edit_cols < 1) edit_cols = 1;
 
     place_win(&E.title_win, title_h, cols, 0, 0);
-    if (E.out_visible) place_win(&E.out_win, out_h, cols, title_h + edit_h, 0);
+    if (E.out_visible && E.out_docked) {
+        /* ^L: the console is the last column of the split, a rule on its left */
+        int dock_w = edit_cols * 2 / 5;
+        if (dock_w < 24) dock_w = 24;
+        if (dock_w > edit_cols - 21) dock_w = edit_cols - 21;
+        if (dock_w < 1) dock_w = 1;
+        int dock_x = edit_cols - dock_w;
+        place_win(&E.out_win, edit_h, dock_w, title_h, dock_x);
+        place_win(&E.out_div, edit_h, 1, title_h, dock_x - 1 < 0 ? 0 : dock_x - 1);
+        edit_cols = dock_x - 1;
+        if (edit_cols < 1) edit_cols = 1;
+    } else {
+        if (E.out_div) { delwin(E.out_div); E.out_div = NULL; }
+        if (E.out_visible) place_win(&E.out_win, out_h, cols, title_h + edit_h, 0);
+    }
     if (E.out_visible && E.out_win && run_active())
         run_resize(getmaxx(E.out_win), getmaxy(E.out_win) - 1);
     place_win(&E.status_win, status_h, cols, rows - 1, 0);
@@ -201,35 +217,7 @@ static void render_title(void) {
     wattron(E.title_win, COLOR_PAIR(COLOR_PAIR_TITLE) | A_BOLD);
     Pane *ap = E.panes[E.active];
 
-    if (E.show_shortcuts) {
-        if (ap->dis_mode)
-            wprintw(E.title_win,
-                " [DISASM] Tab:Info/Functions/Disasm  Enter:Disassemble  Arrows/jk  PgUp/PgDn/Space  g/G:Top/End  s:Sort"
-                "  /:Filter  ':':Go to addr  Esc:Back/Close  F9:Close  ^E:Next pane  ^Q:Quit");
-        else if (ap->mem_mode)
-            wprintw(E.title_win,
-                " [MEMORY] F8:Close  p:Process  t:Type  m:Mode  s:Scan  n:New  Enter:Edit  a:Save"
-                "  f:Freeze  x:Hex  g:Goto  Tab:Saved  ^Q:Quit");
-        else if (ap->img_mode)
-            wprintw(E.title_win,
-                " [IMAGE] d:Dither on/off  r:Reload  F2:Hex  F3:Info  F1:Tree  ^L:Split  ^Q:Quit");
-        else if (ap->doc_mode)
-            wprintw(E.title_win,
-                " [DOC] Arrows/jk:Scroll  PgUp/PgDn/Space  g/G:Top/End  ^F:Find  ^N/^P:Next/Prev"
-                "  %s  ^Q:Quit", ap->binary_view ? "F2:Hex" : "F7:Edit the text");
-        else if (ap->table_mode)
-            wprintw(E.title_win,
-                " [TABLE] Arrows/hjkl:Move  Enter/e:Edit cell  s:Sort col (adds)  S:Unsort all  f:Filter col  F:Unfilter all  w:Save rows shown  v:Show cell"
-                "  Tab:Next table  ^F:Find  ^N/^P  ^Z/^Y:Undo/Redo  ^S:Save  F6:Exit  ^Q:Quit");
-        else if (ap->hex_mode)
-            wprintw(E.title_win,
-                " [HEX] Tab:Switch  ^J:Jump  ^F:Search  ^N/^P:Next/Prev"
-                "  ^S:Save  F2:Exit Hex  ^Q:Quit");
-        else
-            wprintw(E.title_win,
-                " ^O:SaveAs  ^S:Save  ^K:Line  ^B:Run  ^B^B/F5:Build/Run opts  ^F:Find  ^Z:Undo"
-                "  ^R:LN  ^W:Wipe  ^D:Fmt  F1:Tree  F2:Hex  F3:Info  F4:HL  F6:Table  F7:Doc  ^A:Help  ^Q:Quit");
-    } else {
+    {
         bool mod         = ap->hex_mode ? (ap->hex && ap->hex->modified) : ap->modified;
         const char *hex_tag  = ap->dis_mode ? "  [DISASM]" : ap->mem_mode ? "  [MEMORY]" : ap->img_mode ? "  [IMAGE]" : ap->doc_mode ? "  [DOC]"
                              : ap->table_mode ? "  [TABLE]" : ap->hex_mode ? "  [HEX]" : "";
@@ -266,7 +254,8 @@ static void render_title(void) {
         snprintf(left, sizeof left, " Abyss  │  %s%s%s%s%s%s", base, mod ? " ●" : "",
                  hex_tag, tree_tag, hl_tag, srv_tag);
         int lw = title_width(left);
-        const char *help = "  ^A: shortcuts ";
+        char help[40], kn[16];                /* the key that opens the settings, as set */
+        snprintf(help, sizeof help, "  %s: shortcuts ", keycfg_key_name(keycfg_physical('a' & 0x1f), kn, sizeof kn));
         int hw = title_width(help);
         wprintw(E.title_win, "%s", left);
         wclrtoeol(E.title_win);
@@ -453,25 +442,53 @@ static size_t out_layout(WINDOW *win, int y0, int w, size_t first, int h,
 }
 
 static void render_output(void) {
-    if (!E.out_visible || !E.out_win || !E.out_text) return;
+    if (!E.out_visible || !E.out_win) return;
+    if (E.out_docked && E.out_div) {
+        werase(E.out_div);
+        int cp = E.out_focus ? COLOR_PAIR_ACTIVE_BORDER : COLOR_PAIR_INACTIVE_BORDER;
+        wattron(E.out_div, COLOR_PAIR(cp));
+        mvwvline(E.out_div, 0, 0, ACS_VLINE, getmaxy(E.out_div));
+        wattroff(E.out_div, COLOR_PAIR(cp));
+        wnoutrefresh(E.out_div);
+    }
     int h, w; getmaxyx(E.out_win, h, w);
     if (w < 1 || h < 1) return;
     werase(E.out_win);
+    if (!E.out_text) {                       /* docked before any run */
+        wattron(E.out_win, COLOR_PAIR(COLOR_PAIR_TITLE) | A_BOLD | A_REVERSE);
+        mvwhline(E.out_win, 0, 0, ' ', w);
+        mvwaddnstr(E.out_win, 0, 0, " Console  |  ^B: build & run   ^X: close", w);
+        wattroff(E.out_win, COLOR_PAIR(COLOR_PAIR_TITLE) | A_BOLD | A_REVERSE);
+        if (h > 2) {
+            wattron(E.out_win, COLOR_PAIR(COLOR_PAIR_COMMENT));
+            mvwaddnstr(E.out_win, 2, 1, "No program yet: ^B runs the file here.", w - 1);
+            wattroff(E.out_win, COLOR_PAIR(COLOR_PAIR_COMMENT));
+        }
+        wnoutrefresh(E.out_win);
+        return;
+    }
 
-    bool live    = run_active();
+    bool live    = out_live();
     bool console = live && E.out_focus;
     int  y0      = h >= 2 ? 1 : 0;
     int  th      = h - y0;
     if (y0) {
         char hdr[256];
-        if (console)
-            snprintf(hdr, sizeof hdr, " %s  |  type: input   Enter: send   ^D: end of input   ^C: stop   Esc: editor   PgUp/PgDn: scroll",
-                     run_compiling() ? "Compiling..." : "Running");
+        if (console && E.out_docked)
+            snprintf(hdr, sizeof hdr, " %s %.60s  |  Enter: send  ^D: EOF  ^C: stop  Esc: editor  ^L: to the bottom",
+                     run_compiling() ? "Compiling" : "Running", out_name());
+        else if (live && E.out_docked)
+            snprintf(hdr, sizeof hdr, " %s %.60s  |  ^X: type into it", run_compiling() ? "Compiling" : "Running", out_name());
+        else if (E.out_docked)
+            snprintf(hdr, sizeof hdr, " Output of %.60s  |  ^B: run again  ^X: close  wheel: scroll", out_name());
+        else if (console)
+            snprintf(hdr, sizeof hdr, " %s %.60s  |  type: input   Enter: send   ^D: end of input   ^C: stop   Esc: editor   ^X: hide   PgUp/PgDn: scroll",
+                     run_compiling() ? "Compiling" : "Running", out_name());
         else if (live)
-            snprintf(hdr, sizeof hdr, " %s in the background  |  ^B: back to the console",
-                     run_compiling() ? "Compiling" : "Running");
+            snprintf(hdr, sizeof hdr, " %s %.60s in the background  |  ^X: its console",
+                     run_compiling() ? "Compiling" : "Running", out_name());
         else
-            snprintf(hdr, sizeof hdr, " Output  |  Enter: close   ^B: build & run again   PgUp/PgDn, wheel: scroll");
+            snprintf(hdr, sizeof hdr, " Output of %.60s  |  Enter, ^X: close   ^B: build & run again   ^L: side view   PgUp/PgDn, wheel: scroll", out_name());
         wattron(E.out_win, COLOR_PAIR(COLOR_PAIR_TITLE) | A_BOLD | A_REVERSE);
         mvwhline(E.out_win, 0, 0, ' ', w);
         mvwaddnstr(E.out_win, 0, 0, hdr, w);
@@ -564,6 +581,103 @@ static void render_dialog(const char *title) {
     delwin(dw2);
 }
 
+/* ─── The output of each program ──────────────────────────────────
+ * Every file run with ^B keeps its own output: ^X shows the one of the
+ * file being looked at (the console of its program when it still runs).
+ * run.c writes into the buffer given to run_start, so the slot of the
+ * running program is never reused while it runs. */
+#define OUT_SLOTS 8
+typedef struct { char path[4096]; char *text; unsigned long used; } OutSlot;
+static OutSlot       outs[OUT_SLOTS];
+static int           out_run   = -1;    /* slot of the last run          */
+static int           out_shown = -1;    /* slot E.out_text points to     */
+static unsigned long out_tick;
+
+static int out_find(const char *path) {
+    if (!path || !path[0]) return -1;
+    for (int i = 0; i < OUT_SLOTS; i++)
+        if (outs[i].text && strcmp(outs[i].path, path) == 0) return i;
+    return -1;
+}
+
+/* the slot of `path`, emptied, or a new one (the oldest not running) */
+static int out_slot_for_run(const char *path) {
+    int i = out_find(path);
+    if (i < 0) {
+        int best = -1;
+        for (int k = 0; k < OUT_SLOTS; k++) {
+            if (k == out_run && run_active()) continue;
+            if (!outs[k].text) { best = k; break; }
+            if (best < 0 || outs[k].used < outs[best].used) best = k;
+        }
+        if (best < 0) return -1;
+        i = best;
+        if (!outs[i].text) outs[i].text = malloc(RUN_OUT_CAP);
+        if (!outs[i].text) return -1;
+        snprintf(outs[i].path, sizeof outs[i].path, "%s", path);
+    }
+    outs[i].text[0] = '\0';
+    outs[i].used = ++out_tick;
+    return i;
+}
+
+/* the panel shows the program that is running right now */
+static bool out_live(void) {
+    return run_active() && out_shown >= 0 && out_shown == out_run;
+}
+
+static void out_show(int i) {
+    out_shown  = i;
+    E.out_text = i >= 0 ? outs[i].text : NULL;
+    if (i >= 0) outs[i].used = ++out_tick;
+}
+
+static const char *out_name(void) {
+    if (out_shown < 0) return "";
+    const char *n = outs[out_shown].path;
+    for (const char *c = n; *c; c++) if (*c == '/' || *c == '\\') n = c + 1;
+    return n;
+}
+
+static bool pane_text_view(const Pane *p) {
+    return !p->binary_view && !p->hex_mode && !p->table_mode && !p->mem_mode &&
+           !p->dis_mode && !p->img_mode && !p->doc_mode;
+}
+
+/* ^X: the console of the file being looked at, as in VS Code: hidden ->
+ * shown (and typed into when its program runs), shown -> hidden. */
+static void console_toggle(void) {
+    Pane *ap = E.panes[E.active];
+    int i = out_find(ap->filename);
+    if (E.out_docked && E.out_visible && out_live() && (i < 0 || i == out_shown)) {
+        E.out_focus = !E.out_focus;           /* the docked console stays: ^X moves the keys */
+        E.out_follow = true;
+        return;
+    }
+    if (E.out_visible && (i < 0 || i == out_shown)) {
+        if (out_live() && !E.out_focus) { E.out_focus = true; E.out_follow = true; return; }
+        E.out_visible = false;
+        E.out_docked  = false;
+        E.out_focus   = false;
+        layout_windows();
+        force_full_dirty();
+        return;
+    }
+    if (i < 0) {
+        snprintf(E_notify, sizeof E_notify, "%s", ap->filename[0]
+                 ? "No output yet for this file - ^B: build & run"
+                 : "No output: the buffer has no file");
+        return;
+    }
+    out_show(i);
+    E.out_visible = true;
+    E.out_scroll  = 0;
+    E.out_follow  = true;
+    E.out_focus   = out_live();
+    layout_windows();
+    force_full_dirty();
+}
+
 /* ─── Build & run (^B) ────────────────────────────────────────────
  * Saves first — the compiler reads the file from disk, not the buffer —
  * and waits for that save to be on disk. The build and the program then
@@ -572,6 +686,7 @@ static void render_dialog(const char *title) {
 static void build_and_run(void) {
     Pane *ap = E.panes[E.active];
     if (run_active()) {                     /* still running: back to its console */
+        out_show(out_run);
         E.out_visible = true;
         E.out_focus   = true;
         E.out_follow  = true;
@@ -586,14 +701,14 @@ static void build_and_run(void) {
     }
 
     if (!pane_save_file_sync(ap) && !ap->hex_mode) return;   /* E_notify says why */
+    int slot = out_slot_for_run(ap->filename);
+    if (slot < 0) { snprintf(E_notify, sizeof E_notify, "Out of memory for the output"); return; }
+    out_run = slot;
+    out_show(slot);
     E.out_visible = true;
     E.out_scroll  = 0;
     E.out_follow  = true;
     layout_windows();
-    free(E.out_text);
-    E.out_text = malloc(RUN_OUT_CAP);
-    if (!E.out_text) { E.out_visible = false; layout_windows(); return; }
-    E.out_text[0] = '\0';
 
     if (build_has_menu(ap->lang)) {
         char flags[1024];
@@ -615,7 +730,7 @@ static void build_and_run(void) {
  * its output keeps coming), ^B returns to the console, ^Q still quits.
  * Returns false for keys the editor should handle itself. */
 static bool console_key(int key) {
-    if (E.out_visible && !run_active() && E.mode == MODE_NORMAL) {   /* the output of the last run */
+    if (E.out_visible && !E.out_docked && !out_live() && E.mode == MODE_NORMAL) {   /* the output of a finished run */
         switch (key) {
             case KEY_PPAGE:  out_scroll_by(-(out_text_rows - 1)); return true;
             case KEY_NPAGE:  out_scroll_by(out_text_rows - 1);    return true;
@@ -624,7 +739,7 @@ static bool console_key(int key) {
             default:         return false;
         }
     }
-    if (!(E.out_focus && E.out_visible && run_active() && E.mode == MODE_NORMAL)) return false;
+    if (!(E.out_focus && E.out_visible && out_live() && E.mode == MODE_NORMAL)) return false;
     switch (key) {
         case 27:
             E.out_focus = false;
@@ -643,9 +758,10 @@ static bool console_key(int key) {
         case KEY_DOWN:  out_scroll_by(1);                   return true;
         case KEY_PPAGE: out_scroll_by(-(out_text_rows - 1)); return true;
         case KEY_NPAGE: out_scroll_by(out_text_rows - 1);   return true;
-        case 'b' & 0x1f: case 'q' & 0x1f:
-            return false;
         default:
+            if (keycfg_translate(key) == ('b' & 0x1f) || keycfg_translate(key) == ('q' & 0x1f) ||
+                keycfg_translate(key) == ('x' & 0x1f) || keycfg_translate(key) == ('l' & 0x1f))
+                return false;               /* back to its console, quit, hide it, move it: as set in ^A */
             if (key == '\t' || (key >= 32 && key < 256)) {
                 E.out_follow = true;
                 run_input_char(key);
@@ -830,7 +946,7 @@ static void full_redraw(bool force) {
     int rows, cols;
     getmaxyx(stdscr, rows, cols);
     int title_h = 1, status_h = 1;
-    int out_h   = E.out_visible ? (rows / 3) : 0;
+    int out_h   = (E.out_visible && !E.out_docked) ? (rows / 3) : 0;
     int edit_h  = rows - title_h - status_h - out_h;
     if (edit_h < 1) edit_h = 1;
     (void)cols;
@@ -902,6 +1018,8 @@ static void full_redraw(bool force) {
 
     if (E.mode == MODE_BUILD_MENU) {
         render_build_menu();
+    } else if (E.mode == MODE_KEYCFG) {
+        keycfg_render();
     } else if (E.mode != MODE_NORMAL) {
         static const char *titles[] = {
             "",
@@ -1524,7 +1642,7 @@ static bool dis_pane_key(Pane *p, int key) {
     if (key == KEY_F(9)) { dis_toggle(p); return true; }
     if (!p->dis_mode || key == KEY_F(8)) return false;
     if (key == ('q' & 0x1f)) { E.running = false; return true; }
-    if (key == ('a' & 0x1f)) { E.show_shortcuts = !E.show_shortcuts; return true; }
+    if (key == ('a' & 0x1f)) { keycfg_open(); return true; }
     if (key == ('e' & 0x1f)) { editor_focus_next(); return true; }
     if (!dis_key(p->dis, key, p->win_h) && key == 27) {
         p->dis_mode = false;
@@ -1533,9 +1651,43 @@ static bool dis_pane_key(Pane *p, int key) {
     return true;
 }
 
-static void handle_key_normal(int key) {
+/* ^L: the console opens in its own column of the split (empty before any
+ * run, else the output of this file or of the running program), where it
+ * stays open (Enter and the end of the program no longer close it); ^L
+ * typed in that console puts it back below. Once docked: split the pane. */
+static void split_key(void) {
+    if (!E.out_docked) {
+        if (!E.out_visible) {
+            int i = run_active() ? out_run : out_find(E.panes[E.active]->filename);
+            if (i >= 0) out_show(i);
+            E.out_scroll = 0;
+        }
+        E.out_visible = true;
+        E.out_docked  = true;
+        E.out_follow  = true;
+    } else if (E.out_docked && E.out_focus) {
+        E.out_docked = false;
+    } else {
+        editor_split();
+        E.out_focus = false;
+    }
+    layout_windows();
+    force_full_dirty();
+}
 
-    
+static void handle_key_normal(int key) {
+    /* ^A (shortcut settings), whatever the view */
+    if (key == ('a' & 0x1f)) { keycfg_open(); return; }
+    /* ^L with the console on screen or typed into: whatever the view */
+    if (key == ('l' & 0x1f) && (!E.out_docked || E.out_focus)) { split_key(); return; }
+    /* ^X: cuts a selection of the text; otherwise the console of this file */
+    if (key == ('x' & 0x1f)) {
+        Pane *xp = E.panes[E.active];
+        bool cut = !E.tree_focus && !E.hl_focus && !finfo_focus && !E.out_focus &&
+                   pane_text_view(xp) && xp->sel_active;
+        if (!cut) { console_toggle(); return; }
+    }
+
     if (key == KEY_F(1)) {
         if (E.tree) {
             E.tree->visible = !E.tree->visible;
@@ -1639,7 +1791,7 @@ static void handle_key_normal(int key) {
     }
     if (ap->mem_mode) {
         if (key == ('q' & 0x1f)) { E.running = false; return; }
-        if (key == ('a' & 0x1f)) { E.show_shortcuts = !E.show_shortcuts; return; }
+        if (key == ('a' & 0x1f)) { keycfg_open(); return; }
         if (key == ('e' & 0x1f)) { editor_focus_next(); return; }
         if (!mem_ui_key(key, ap->win_h) && key == 27) {   /* Esc on an empty process list */
             ap->mem_mode = false;
@@ -1655,10 +1807,10 @@ static void handle_key_normal(int key) {
     /* Image view: nothing to edit; F2 opens the bytes in the hex view. */
     if (ap->img_mode && ap->img) {
         if (key == ('q' & 0x1f)) { E.running = false; return; }
-        if (key == ('a' & 0x1f)) { E.show_shortcuts = !E.show_shortcuts; return; }
+        if (key == ('a' & 0x1f)) { keycfg_open(); return; }
         if (key == 'r' || key == 'R') { img_reload(ap->img); return; }
         if (key == 'd' || key == 'D') { img_toggle_dither(ap->img); return; }
-        if (key == ('l' & 0x1f)) { editor_split(); layout_windows(); return; }
+        if (key == ('l' & 0x1f)) { split_key(); return; }
         if (key == ('e' & 0x1f)) { editor_focus_next(); return; }
         if (key == KEY_F(2)) {
             if (!ap->hex) ap->hex = hex_new();
@@ -1674,8 +1826,8 @@ static void handle_key_normal(int key) {
     if (ap->doc_mode && ap->doc) {
         DocView *dv = ap->doc;
         if (key == ('q' & 0x1f)) { E.running = false; return; }
-        if (key == ('a' & 0x1f)) { E.show_shortcuts = !E.show_shortcuts; return; }
-        if (key == ('l' & 0x1f)) { editor_split(); layout_windows(); return; }
+        if (key == ('a' & 0x1f)) { keycfg_open(); return; }
+        if (key == ('l' & 0x1f)) { split_key(); return; }
         if (key == ('e' & 0x1f)) { editor_focus_next(); return; }
         if (key == KEY_F(7) && !ap->binary_view) { ap->doc_mode = false; force_full_dirty(); return; }
         if (key == ('s' & 0x1f) && !ap->binary_view) {      /* the Markdown text behind the view */
@@ -1707,7 +1859,7 @@ static void handle_key_normal(int key) {
         TableView *tv = ap->table;
         if (key == ('q' & 0x1f)) { E.running = false; return; }
         if (tv->menu.open) { tbl_filter_menu_key(tv, key, ap->win_h); return; }
-        if (key == ('a' & 0x1f)) { E.show_shortcuts = !E.show_shortcuts; return; }
+        if (key == ('a' & 0x1f)) { keycfg_open(); return; }
         if (key == KEY_F(6))     { ap->table_mode = false; force_full_dirty(); return; }
         if (key == KEY_F(2)) {
             ap->table_mode = false;
@@ -1782,7 +1934,7 @@ static void handle_key_normal(int key) {
 
     if (ap->hex_mode && ap->hex) {
         if (key == ('q' & 0x1f)) { E.running = false; return; }
-        if (key == ('a' & 0x1f)) { E.show_shortcuts = !E.show_shortcuts; return; }
+        if (key == ('a' & 0x1f)) { keycfg_open(); return; }
         if (key == KEY_F(2)) {
             ap->hex_mode = false;
             if (ap->binary_view) {               /* back to the picture / document */
@@ -1893,10 +2045,10 @@ static void handle_key_normal(int key) {
             pane_wipe_file(ap);
             if (E.hl && E.hl->visible) E.hl->dirty = true;
             break;
-        case 'l' & 0x1f: editor_split(); layout_windows(); break;
+        case 'l' & 0x1f: split_key(); break;
         case 'e' & 0x1f: editor_focus_next(); break;
         case 'g' & 0x1f: open_dialog(MODE_GOTO_LINE, NULL); break;
-        case 'a' & 0x1f: E.show_shortcuts = !E.show_shortcuts; break;
+        case 'a' & 0x1f: keycfg_open(); break;
 
         case 'd' & 0x1f:
             pane_beautify(ap);
@@ -2037,6 +2189,7 @@ void editor_init(void) {
     E.npanes     = 1;
     E.active     = 0;
     E.running    = true;
+    keycfg_init();                  /* ^A: the shortcuts saved in the executable */
     E.tree       = ft_new();
     E.tree_focus = false;
     E.finfo      = fi_new();
@@ -2084,6 +2237,7 @@ void editor_cleanup(void) {
     if (E.title_win)  delwin(E.title_win);
     if (E.status_win) delwin(E.status_win);
     if (E.out_win)    delwin(E.out_win);
+    if (E.out_div)    delwin(E.out_div);
     if (E.tree) {
         if (E.tree->win) delwin(E.tree->win);
         ft_free(E.tree);
@@ -2093,7 +2247,7 @@ void editor_cleanup(void) {
     E.finfo = NULL;
     E.hl    = NULL;
     run_stop();
-    free(E.out_text);
+    for (int i = 0; i < OUT_SLOTS; i++) { free(outs[i].text); outs[i].text = NULL; }
     E.out_text = NULL;
     pthread_mutex_destroy(&E.save_mutex);
     server_stop();
@@ -2313,13 +2467,13 @@ static void mouse_at(int y, int x, unsigned long b) {
     if (E.mode != MODE_NORMAL) return;
 
     if (mouse_in(E.title_win, y, x, &wy, &wx)) {    /* its hints: ^A, the shortcuts */
-        if (click) mouse_key(hint_at(y, x, E.show_shortcuts));
+        if (click) mouse_key(hint_at(y, x, false));
         return;
     }
     if (E.out_visible && mouse_in(E.out_win, y, x, &wy, &wx)) {
         if (dir) out_scroll_by(3 * dir);
         else if (wy == 0) mouse_key(hint_at(y, x, false));      /* the header: what keys do */
-        else if (run_active()) { focus_pane(E.active); E.out_focus = true; }
+        else if (out_live()) { focus_pane(E.active); E.out_focus = true; }
         return;
     }
     if (E.tree && E.tree->visible && mouse_in(E.tree->win, y, x, &wy, &wx)) {
@@ -2633,7 +2787,7 @@ void editor_run(const char *initial_file) {
 
         /* Enter closes the output panel (only outside dialogs and menus,
          * where Enter has its own meaning) */
-        if (E.out_visible && E.mode == MODE_NORMAL && !(E.out_focus && run_active()) &&
+        if (E.out_visible && !E.out_docked && E.mode == MODE_NORMAL && !(E.out_focus && run_active()) &&
             (key == '\n' || key == '\r' || key == KEY_ENTER)) {
             E.out_visible = false;
             layout_windows();
@@ -2789,7 +2943,7 @@ void editor_run(const char *initial_file) {
 
         if (build_tap_pending && !in_paste) {
             build_tap_pending = false;
-            if (key == ('b' & 0x1f) && E.mode == MODE_NORMAL) {
+            if (keycfg_translate(key) == ('b' & 0x1f) && E.mode == MODE_NORMAL) {
                 build_menu_open();                  /* ^B ^B */
                 full_redraw(true);
                 continue;
@@ -2809,12 +2963,18 @@ void editor_run(const char *initial_file) {
 #endif
         if (console_key(key)) { full_redraw(false); continue; }
 
+        /* the shortcuts as set in ^A: the chosen key becomes the default
+         * one the handlers test for (dialogs and menus keep their keys) */
+        if (E.mode == MODE_NORMAL && !(key = keycfg_translate(key))) { full_redraw(false); continue; }
+
         EditorMode prev_mode = E.mode;
         if (E.mode == MODE_NORMAL)           handle_key_normal(key);
         else if (E.mode == MODE_BUILD_MENU)  handle_key_build_menu(key);
+        else if (E.mode == MODE_KEYCFG)      keycfg_key(key);
         else                                 handle_key_dialog(key);
 
-        if (prev_mode == MODE_BUILD_MENU && E.mode == MODE_NORMAL) force_full_dirty();
+        if ((prev_mode == MODE_BUILD_MENU || prev_mode == MODE_KEYCFG)
+            && E.mode == MODE_NORMAL) force_full_dirty();
 
         bool force = (prev_mode != MODE_NORMAL && E.mode == MODE_NORMAL);
         full_redraw(force);
