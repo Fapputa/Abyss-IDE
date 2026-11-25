@@ -2422,28 +2422,76 @@ static void pane_wheel(Pane *p, int dir, int wy, int wx, unsigned long b) {
  * elsewhere: a selection; a row of the tree / F8 / F9 / table: selects it,
  * a second click on the selected one is Enter; a key named on a hint bar:
  * that key). Dialogs keep the keyboard only. */
+/* the drag in a text pane: the pane pressed (-1: none), where the press put
+ * the cursor, the last pointer position (screen) */
+static int    press_pane = -1;
+static size_t press_at;
+static int    drag_y, drag_x;
+
+/* the pane of the drag, if it is still a text view */
+static Pane *drag_pane(void) {
+    int i = press_pane;
+    if (i < 0 || i >= E.npanes || E.mode != MODE_NORMAL) return NULL;
+    Pane *p = E.panes[i];
+    if (p->dis_mode || p->mem_mode || p->img_mode || p->doc_mode || p->table_mode || p->hex_mode || !p->win) return NULL;
+    return p;
+}
+
+/* the selection to the pointer at (y, x) of the screen; past the edges:
+ * the nearest cell (pane_click scrolls the cursor into view) */
+static void drag_to(Pane *p, int y, int x) {
+    int by, bx;
+    getbegyx(p->win, by, bx);
+    int wy = y - by, wx = x - bx;
+    if (wy < 0) wy = 0;
+    if (wy >= p->win_h) wy = p->win_h - 1;
+    if (wx < 0) wx = 0;
+    if (wx >= p->win_w) wx = p->win_w - 1;
+    p->cursor = press_at;                            /* the anchor stays where pressed */
+    p->sel_active = false;
+    pane_click(p, wy, wx, true);
+}
+
+/* the pointer held on or past the top / bottom row of the pane: scroll */
+static bool drag_edge(void) {
+    Pane *p = drag_pane();
+    if (!p) return false;
+    int by = getbegy(p->win);
+    return drag_y <= by || drag_y >= by + p->win_h - 1;
+}
+
+/* a tick while the pointer is held at an edge: one line further */
+static void drag_tick(void) {
+    Pane *p = drag_pane();
+    if (!p) { press_pane = -1; return; }
+    int by = getbegy(p->win);
+    if (drag_y <= by && p->scroll_line > 0) p->scroll_line--;
+    else if (drag_y >= by + p->win_h - 1) {
+        if (p->li->dirty) li_rebuild(p->li, p->buf);
+        if (p->scroll_line + (size_t)p->win_h < li_line_count(p->li)) p->scroll_line++;
+    }
+    drag_to(p, drag_y, drag_x);
+}
+
 static void mouse_at(int y, int x, unsigned long b) {
-    static int press_pane = -1;                      /* text pane of the last press */
     int dir = b & BUTTON4_PRESSED ? -1 : (b & MOUSE_WHEEL_DOWN) ? 1 : 0;
     bool click = b & BUTTON1_PRESSED, release = b & BUTTON1_RELEASED;
+    bool motion = (b & REPORT_MOUSE_POSITION) && !click && !release && !dir;
     int wy, wx;
 
+    if (motion) {                                    /* the drag: the selection follows */
+        Pane *p = drag_pane();
+        if (!p) return;
+        drag_y = y; drag_x = x;
+        drag_to(p, y, x);
+        return;
+    }
     if (release) {                                   /* end of a drag in the text */
-        int i = press_pane;
+        Pane *p = drag_pane();
         press_pane = -1;
-        if (i < 0 || i >= E.npanes || E.mode != MODE_NORMAL) return;
-        Pane *p = E.panes[i];
-        if (p->dis_mode || p->mem_mode || p->img_mode || p->doc_mode || p->table_mode || p->hex_mode || !p->win) return;
-        int by, bx;
-        getbegyx(p->win, by, bx);
-        wy = y - by; wx = x - bx;                    /* past the edges: the nearest cell */
-        if (wy < 0) wy = 0;
-        if (wy >= p->win_h) wy = p->win_h - 1;
-        if (wx < 0) wx = 0;
-        if (wx >= p->win_w) wx = p->win_w - 1;
-        size_t at = p->cursor;
-        pane_click(p, wy, wx, true);
-        if (p->cursor == at) p->sel_active = false;  /* released where pressed: a click */
+        if (!p) return;
+        drag_to(p, y, x);
+        if (p->cursor == press_at) p->sel_active = false;  /* released where pressed: a click */
         return;
     }
     if (!dir && !click) return;
@@ -2532,6 +2580,8 @@ static void mouse_at(int y, int x, unsigned long b) {
         } else {
             pane_click(p, wy, wx, false);
             press_pane = i;
+            press_at = p->cursor;
+            drag_y = y; drag_x = x;
         }
         return;
     }
@@ -2626,7 +2676,11 @@ void editor_run(const char *initial_file) {
     mouseinterval(0);                       /* a press is a click, no wait */
     /* the mouse in every view (see mouse_event); the terminal's own
      * selection then takes Shift + drag */
-    mousemask(BUTTON1_PRESSED | BUTTON1_RELEASED | BUTTON4_PRESSED | MOUSE_WHEEL_DOWN, NULL);
+    mousemask(BUTTON1_PRESSED | BUTTON1_RELEASED | BUTTON4_PRESSED | MOUSE_WHEEL_DOWN | REPORT_MOUSE_POSITION, NULL);
+#ifndef _WIN32
+    printf("\033[?1002h");                 /* motion while a button is held: the drag */
+    fflush(stdout);
+#endif
     curs_set(0);
 
     colors_init();
@@ -2702,6 +2756,7 @@ void editor_run(const char *initial_file) {
             if (dt > 0 && (tmo < 0 || dt < tmo)) tmo = dt;
         }
         if (run_active() && (tmo < 0 || tmo > 25)) tmo = 25;   /* live console */
+        if (drag_edge() && (tmo < 0 || tmo > 40)) tmo = 40;   /* drag held at an edge: scroll */
 	#ifdef _WIN32
     		if (tmo < 0) tmo = 100;   /* pas de SIGWINCH sous Windows : on sonde la taille toutes les 100 ms */
 	#endif
@@ -2755,13 +2810,17 @@ void editor_run(const char *initial_file) {
             }
         }
 
+        if (key == ERR && drag_edge()) { drag_tick(); force_full_dirty(); full_redraw(false); continue; }
         mem_ui_tick();                              /* frozen addresses */
         if (key == ERR && dis_ui_poll()) { full_redraw(false); continue; }   /* F9 debuggee stopped */
         if (key == ERR && mem_visible()) {          /* live values: once a second, F8 only */
             if (mem_ui_refresh_due()) full_redraw(false);
             continue;
         }
-        if (key == 0 || key == ERR || key == 0x16) continue;
+#ifdef _WIN32
+        if (key == 0x16) continue;
+#endif
+        if (key == 0 || key == ERR) continue;
 
         if (key == KEY_MOUSE && !in_paste) {       /* every view, see mouse_event */
             mouse_event();                          /* (it clears E_notify on a press only) */
@@ -2982,6 +3041,7 @@ void editor_run(const char *initial_file) {
 
     mousemask(0, NULL);
 #ifndef _WIN32
+    printf("\033[?1002l");
     printf("\033[?2004l");
     printf("\033[<u");      /* pop the keyboard-protocol flags */
     fflush(stdout);

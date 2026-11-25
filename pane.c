@@ -3,6 +3,7 @@
 
 extern char E_notify[256];
 #include "utf8.h"
+#include "winclip.h"
 #include <string.h>
 
 GapBuf *gb_clone(const GapBuf *g);
@@ -952,8 +953,74 @@ void pane_redo(Pane *p) {
     }
 }
 
+/* ─── System clipboard ───────────────────────────────────────────
+ * Copy: wl-copy (Wayland) / xclip / xsel (X11), else OSC 52 (the terminal
+ * keeps it, also over ssh). Paste: wl-paste / xclip / xsel; nothing there:
+ * the internal clipboard. */
+#ifndef _WIN32
+static bool clip_cmd_put(const char *cmd, const char *s, size_t n) {
+    FILE *f = popen(cmd, "w");
+    if (!f) return false;
+    size_t w = fwrite(s, 1, n, f);
+    return pclose(f) == 0 && w == n;
+}
+
+static void clip_osc52(const char *s, size_t n) {
+    static const char b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    fputs("\033]52;c;", stdout);
+    for (size_t i = 0; i < n; i += 3) {
+        unsigned v = (unsigned char)s[i] << 16;
+        if (i + 1 < n) v |= (unsigned char)s[i + 1] << 8;
+        if (i + 2 < n) v |= (unsigned char)s[i + 2];
+        putchar(b64[v >> 18 & 63]); putchar(b64[v >> 12 & 63]);
+        putchar(i + 1 < n ? b64[v >> 6 & 63] : '=');
+        putchar(i + 2 < n ? b64[v & 63] : '=');
+    }
+    fputs("\a", stdout);
+    fflush(stdout);
+}
+
+/* the way the text went: "wl-copy", "xclip", "xsel" or "OSC 52" */
+static const char *clip_sys_put(const char *s, size_t n) {
+    if (getenv("WAYLAND_DISPLAY") && clip_cmd_put("wl-copy >/dev/null 2>&1", s, n)) return "wl-copy";
+    if (getenv("DISPLAY")) {
+        if (clip_cmd_put("xclip -selection clipboard -i >/dev/null 2>&1", s, n)) return "xclip";
+        if (clip_cmd_put("xsel --clipboard --input >/dev/null 2>&1", s, n))      return "xsel";
+    }
+    clip_osc52(s, n);
+    return "OSC 52";
+}
+
+/* the system clipboard, malloc'd (NULL: none / empty) */
+static char *clip_cmd_get(const char *cmd, size_t *len) {
+    FILE *f = popen(cmd, "r");
+    if (!f) return NULL;
+    size_t cap = 4096, n = 0;
+    char *b = malloc(cap);
+    for (size_t r; b && (r = fread(b + n, 1, cap - n, f)) > 0; ) {
+        n += r;
+        if (n == cap) { char *nb = realloc(b, cap *= 2); if (!nb) { free(b); b = NULL; } else b = nb; }
+    }
+    if (pclose(f) != 0 || !b || !n) { free(b); return NULL; }
+    *len = n;
+    return b;
+}
+
+static char *clip_sys_get(size_t *len) {
+    char *s = NULL;
+    if (getenv("WAYLAND_DISPLAY")) s = clip_cmd_get("wl-paste -n 2>/dev/null", len);
+    if (!s && getenv("DISPLAY"))
+        if (!(s = clip_cmd_get("xclip -selection clipboard -o 2>/dev/null", len)))
+            s = clip_cmd_get("xsel --clipboard --output 2>/dev/null", len);
+    return s;
+}
+#endif
+
 void pane_copy(Pane *p) {
-    if (!p->sel_active) return;
+    if (!p->sel_active) {                            /* say it: a silent ^C looks broken */
+        snprintf(E_notify, sizeof E_notify, "^C: nothing selected - drag with the mouse or Shift+arrows first");
+        return;
+    }
     size_t s0 = min_sz(p->sel_anchor, p->cursor);
     size_t s1 = max_sz(p->sel_anchor, p->cursor);
     size_t len = s1-s0;
@@ -961,6 +1028,14 @@ void pane_copy(Pane *p) {
     p->clip.text = malloc(len+1);
     gb_get_range(p->buf, s0, len, p->clip.text);
     p->clip.text[len] = '\0'; p->clip.len = len;
+#ifndef _WIN32
+    const char *how = len ? clip_sys_put(p->clip.text, len) : "-";
+    snprintf(E_notify, sizeof E_notify, "Copied %zu bytes (%s)", len, how);
+#else
+    bool sys = len && winclip_put(p->clip.text, len);
+    snprintf(E_notify, sizeof E_notify, sys ? "Copied %zu bytes (Windows clipboard)"
+                                            : "Copied %zu bytes (inside Abyss only: the Windows clipboard refused it)", len);
+#endif
     p->sel_active = false;
 }
 
@@ -976,8 +1051,31 @@ void pane_cut(Pane *p) {
 }
 
 void pane_paste(Pane *p) {
+#ifndef _WIN32
+    size_t n = 0;
+    char *sys = clip_sys_get(&n);                    /* what was copied anywhere */
+    if (sys) {
+        size_t m = 0;                                /* \r\n → \n */
+        for (size_t i = 0; i < n; i++) if (sys[i] != '\r') sys[m++] = sys[i];
+        sys[m] = '\0';
+        free(p->clip.text);
+        p->clip.text = sys; p->clip.len = m;
+    }
+#else
+    size_t n = 0;
+    char *sys = winclip_get(&n);                     /* what was copied anywhere (\r\n already \n) */
+    if (sys) {
+        free(p->clip.text);
+        p->clip.text = sys; p->clip.len = n;
+    }
+#endif
     if (!p->clip.text || !p->clip.len) return;
-    pane_push_undo(p);
+    if (p->sel_active) {                             /* the paste replaces the selection */
+        size_t s0 = min_sz(p->sel_anchor, p->cursor), s1 = max_sz(p->sel_anchor, p->cursor);
+        pane_push_undo(p);
+        gb_delete(p->buf, s0, s1 - s0); p->cursor = s0;
+        p->sel_active = false;
+    } else pane_push_undo(p);
     gb_insert_str(p->buf, p->cursor, p->clip.text, p->clip.len);
     p->cursor += p->clip.len;
     mark_dirty(p); li_rebuild(p->li, p->buf);

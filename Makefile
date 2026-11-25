@@ -27,6 +27,7 @@ SRC     = gap_buf.c  \
           memscan.c  \
           memview.c  \
           kcstore.c  \
+          winclip.c  \
           keycfg.c   \
           dbg.c
 
@@ -79,7 +80,7 @@ all: $(TARGET) lsc lsc-config
 $(TARGET): $(OBJ)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-%.o: %.c abyss.h imgdecode.h memscan.h elfload.h peload.h disasm.h disview.h kcstore.h
+%.o: %.c abyss.h imgdecode.h memscan.h elfload.h peload.h disasm.h disview.h kcstore.h winclip.h
 	$(CC) $(CFLAGS) $(EXTRA_DEFS) -c -o $@ $<
 
 # debugger (F9): dbg.h is not in the list above
