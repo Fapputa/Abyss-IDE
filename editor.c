@@ -2087,8 +2087,8 @@ static void handle_key_normal(int key) {
             break;
 
         default:
-            if (key >= 32 && key < 127) pane_insert_char(ap, (char)key);
-            else if (key >= 128)         pane_insert_char(ap, (char)key);
+            if (key >= 32 && key < 127)          pane_insert_char(ap, (char)key);
+            else if (key >= 128 && key < 256)    pane_insert_char(ap, (char)key);
             
             if (E.hl && E.hl->visible) E.hl->dirty = true;
             break;
@@ -2305,6 +2305,420 @@ static int key_read(WINDOW *w) {
 #else
 #  define key_read(w) wgetch(w)
 #endif
+
+#if !defined(_WIN32) && defined(NCURSES_VERSION)
+/* Register common CSI and SS3 key encodings not already in this TERM's
+ * terminfo (never overwriting or prefix-colliding with existing entries).
+ * Under Kitty keyboard protocol (CSI > 1 u), terminals send CSI forms
+ * (\033[A.., \033[H/F, \033[P/Q/13~/S) even when ncurses enables DECCKM
+ * (smkx), while most terminfos only define SS3 (\033OA..). Registering
+ * both CSI and SS3 variants also keeps arrow/navigation/function keys
+ * working across terminals with mismatched TERM, tmux/screen, rxvt, st,
+ * Linux console, macOS Terminal, Windows Terminal, and SSH. */
+static void term_register_keys(void) {
+    static const struct { const char *seq; int code; } map[] = {
+        /* Arrows: CSI, SS3, and explicit param-1 forms */
+        { "\033[A",     KEY_UP },     { "\033[B",     KEY_DOWN },
+        { "\033[C",     KEY_RIGHT },  { "\033[D",     KEY_LEFT },
+        { "\033OA",     KEY_UP },     { "\033OB",     KEY_DOWN },
+        { "\033OC",     KEY_RIGHT },  { "\033OD",     KEY_LEFT },
+        { "\033[1A",    KEY_UP },     { "\033[1B",    KEY_DOWN },
+        { "\033[1C",    KEY_RIGHT },  { "\033[1D",    KEY_LEFT },
+        { "\033[1;1A",  KEY_UP },     { "\033[1;1B",  KEY_DOWN },
+        { "\033[1;1C",  KEY_RIGHT },  { "\033[1;1D",  KEY_LEFT },
+        /* Shift + Arrows: xterm/Kitty/VTE, legacy xterm, SS3, rxvt */
+        { "\033[1;2A",  KEY_SR },     { "\033[1;2B",  KEY_SF },
+        { "\033[1;2C",  KEY_SRIGHT }, { "\033[1;2D",  KEY_SLEFT },
+        { "\033[2A",    KEY_SR },     { "\033[2B",    KEY_SF },
+        { "\033[2C",    KEY_SRIGHT }, { "\033[2D",    KEY_SLEFT },
+        { "\033O2A",    KEY_SR },     { "\033O2B",    KEY_SF },
+        { "\033O2C",    KEY_SRIGHT }, { "\033O2D",    KEY_SLEFT },
+        { "\033O1;2A",  KEY_SR },     { "\033O1;2B",  KEY_SF },
+        { "\033O1;2C",  KEY_SRIGHT }, { "\033O1;2D",  KEY_SLEFT },
+        { "\033[a",     KEY_SR },     { "\033[b",     KEY_SF },
+        { "\033[c",     KEY_SRIGHT }, { "\033[d",     KEY_SLEFT },
+        /* Home / End / Insert / Delete / PgUp / PgDn / Backtab */
+        { "\033[H",     KEY_HOME },   { "\033[F",     KEY_END },
+        { "\033OH",     KEY_HOME },   { "\033OF",     KEY_END },
+        { "\033[1~",    KEY_HOME },   { "\033[4~",    KEY_END },
+        { "\033[7~",    KEY_HOME },   { "\033[8~",    KEY_END },
+        { "\033[1;1H",  KEY_HOME },   { "\033[1;1F",  KEY_END },
+        { "\033[2~",    KEY_IC },     { "\033[3~",    KEY_DC },
+        { "\033[5~",    KEY_PPAGE },  { "\033[6~",    KEY_NPAGE },
+        { "\033[Z",     KEY_BTAB },
+        /* F1-F12: SS3, CSI (Kitty/xterm), VT220/rxvt, Linux console */
+        { "\033OP",     KEY_F(1) },   { "\033OQ",     KEY_F(2) },
+        { "\033OR",     KEY_F(3) },   { "\033OS",     KEY_F(4) },
+        { "\033[P",     KEY_F(1) },   { "\033[Q",     KEY_F(2) },
+        { "\033[R",     KEY_F(3) },   { "\033[S",     KEY_F(4) },
+        { "\033[11~",   KEY_F(1) },   { "\033[12~",   KEY_F(2) },
+        { "\033[13~",   KEY_F(3) },   { "\033[14~",   KEY_F(4) },
+        { "\033[15~",   KEY_F(5) },   { "\033[17~",   KEY_F(6) },
+        { "\033[18~",   KEY_F(7) },   { "\033[19~",   KEY_F(8) },
+        { "\033[20~",   KEY_F(9) },   { "\033[21~",   KEY_F(10) },
+        { "\033[23~",   KEY_F(11) },  { "\033[24~",   KEY_F(12) },
+        { "\033[[A",    KEY_F(1) },   { "\033[[B",    KEY_F(2) },
+        { "\033[[C",    KEY_F(3) },   { "\033[[D",    KEY_F(4) },
+        { "\033[[E",    KEY_F(5) },
+        /* Shift + F1-F12 (KEY_F(13)..KEY_F(24)) */
+        { "\033[1;2P",  KEY_F(13) },  { "\033[1;2Q",  KEY_F(14) },
+        { "\033[1;2R",  KEY_F(15) },  { "\033[13;2~", KEY_F(15) },
+        { "\033[1;2S",  KEY_F(16) },
+        { "\033O2P",    KEY_F(13) },  { "\033O2Q",    KEY_F(14) },
+        { "\033O2R",    KEY_F(15) },  { "\033O2S",    KEY_F(16) },
+        { "\033O1;2P",  KEY_F(13) },  { "\033O1;2Q",  KEY_F(14) },
+        { "\033O1;2R",  KEY_F(15) },  { "\033O1;2S",  KEY_F(16) },
+        { "\033[15;2~", KEY_F(17) },  { "\033[17;2~", KEY_F(18) },
+        { "\033[18;2~", KEY_F(19) },  { "\033[19;2~", KEY_F(20) },
+        { "\033[20;2~", KEY_F(21) },  { "\033[21;2~", KEY_F(22) },
+        { "\033[23;2~", KEY_F(23) },  { "\033[24;2~", KEY_F(24) },
+    };
+    for (size_t i = 0; i < sizeof map / sizeof *map; i++)
+        if (key_defined(map[i].seq) == 0) define_key(map[i].seq, map[i].code);
+}
+#endif
+
+/* ─── Escape-sequence decoder (CSI / SS3 / Kitty / modifyOtherKeys) ── */
+
+enum {
+    ESC_LITERAL = 0,    /* bare Esc (27) */
+    ESC_KEY,            /* decoded into *out_key */
+    ESC_IGNORE,         /* complete sequence with no editor action */
+    ESC_PASTE_START,    /* CSI 200~ */
+    ESC_PASTE_END,      /* CSI 201~ */
+};
+
+/* xterm / Kitty modifier parameter (1 + bitmask) -> active modifier bits,
+ * stripping Kitty lock bits (64: CapsLock, 128: NumLock). */
+static int esc_mod_bits(int mod) {
+    if (mod <= 1) return 0;
+    return (mod - 1) & ~(64 | 128);
+}
+
+static int esc_arrow_key(char dir, int m) {
+    if (m == 0) {
+        switch (dir) {
+            case 'A': return KEY_UP;
+            case 'B': return KEY_DOWN;
+            case 'C': return KEY_RIGHT;
+            case 'D': return KEY_LEFT;
+        }
+    } else if (m == 1) {
+        switch (dir) {
+            case 'A': return KEY_SR;
+            case 'B': return KEY_SF;
+            case 'C': return KEY_SRIGHT;
+            case 'D': return KEY_SLEFT;
+        }
+    }
+    return 0;
+}
+
+/* Decode a Kitty CSI u or xterm modifyOtherKeys codepoint + modifier. */
+static int esc_decode_codepoint(int cp, int shifted, int mod) {
+    int  m     = esc_mod_bits(mod);
+    bool shift = (m & 1) != 0;
+    bool alt   = (m & 2) != 0;
+    bool ctrl  = (m & 4) != 0;
+    bool other = (m & ~7) != 0;
+
+    /* Kitty functional / numpad PUA codepoints (57344..63743). */
+    if (cp >= 57344 && cp <= 63743) {
+        if (ctrl || alt || other) return 0;
+        if (cp >= 57399 && cp <= 57408) return '0' + (cp - 57399);
+        switch (cp) {
+            case 57409: return '.';
+            case 57410: return '/';
+            case 57411: return '*';
+            case 57412: return '-';
+            case 57413: return '+';
+            case 57414: return '\n';
+            case 57415: return '=';
+            case 57416: return ',';
+            case 57417: return shift ? KEY_SLEFT  : KEY_LEFT;
+            case 57418: return shift ? KEY_SRIGHT : KEY_RIGHT;
+            case 57419: return shift ? KEY_SR     : KEY_UP;
+            case 57420: return shift ? KEY_SF     : KEY_DOWN;
+            case 57421: return shift ? 0 : KEY_PPAGE;
+            case 57422: return shift ? 0 : KEY_NPAGE;
+            case 57423: return shift ? 0 : KEY_HOME;
+            case 57424: return shift ? 0 : KEY_END;
+            case 57425: return shift ? 0 : KEY_IC;
+            case 57426: return shift ? 0 : KEY_DC;
+            default:    return 0;
+        }
+    }
+
+    if (ctrl && !alt && !other) {
+        if (cp == 9) return KEY_BTAB;
+        if (cp == '[') return 27;
+        if (cp >= 0 && cp < 128 && isalpha(cp)) return tolower(cp) & 0x1f;
+        return 0;
+    }
+    if (alt || other) return 0;
+
+    if (cp == 13) return '\n';
+    if (cp == 9)  return shift ? KEY_BTAB : '\t';
+    if (cp == 27) return 27;
+    if (cp == 127 || cp == 8) return KEY_BACKSPACE;
+
+    int ch = (shift && shifted > 0) ? shifted : cp;
+    if (ch >= 32 && ch < 127)
+        return (shift && shifted <= 0 && isalpha(ch)) ? toupper(ch) : ch;
+    if (ch >= 128 && ch <= 0x10FFFF && !(ch >= 0xD800 && ch <= 0xDFFF)) {
+        unsigned char u[4];
+        int n = 0;
+        if (ch < 0x800) {
+            u[n++] = (unsigned char)(0xC0 | (ch >> 6));
+            u[n++] = (unsigned char)(0x80 | (ch & 0x3F));
+        } else if (ch < 0x10000) {
+            u[n++] = (unsigned char)(0xE0 | (ch >> 12));
+            u[n++] = (unsigned char)(0x80 | ((ch >> 6) & 0x3F));
+            u[n++] = (unsigned char)(0x80 | (ch & 0x3F));
+        } else {
+            u[n++] = (unsigned char)(0xF0 | (ch >> 18));
+            u[n++] = (unsigned char)(0x80 | ((ch >> 12) & 0x3F));
+            u[n++] = (unsigned char)(0x80 | ((ch >> 6) & 0x3F));
+            u[n++] = (unsigned char)(0x80 | (ch & 0x3F));
+        }
+        for (int i = n - 1; i >= 1; i--) ungetch(u[i]);
+        return u[0];
+    }
+    return 0;
+}
+
+static int esc_decode_csi(const char *buf, int len, int *out_key) {
+    char fin = buf[len - 1];
+
+    /* Linux console F1-F5: ESC [ [ A .. ESC [ [ E */
+    if (len == 2 && buf[0] == '[' && fin >= 'A' && fin <= 'E') {
+        *out_key = KEY_F(fin - 'A' + 1);
+        return ESC_KEY;
+    }
+    /* rxvt / urxvt Shift + Arrows */
+    if (len == 1 && fin >= 'a' && fin <= 'd') {
+        static const int rk[4] = { KEY_SR, KEY_SF, KEY_SRIGHT, KEY_SLEFT };
+        *out_key = rk[fin - 'a'];
+        return ESC_KEY;
+    }
+    /* Private-prefix CSI (?, >, <, =): device/mode/mouse reports, not keys */
+    if (buf[0] == '?' || buf[0] == '>' || buf[0] == '<' || buf[0] == '=')
+        return ESC_IGNORE;
+
+    /* Numeric parameters p[0..3] with optional colon subparameters sub[0..3]
+     * (e.g. "1;2:1", "97:65;6:2", "27;5;9"). */
+    int  p[4]   = { 0, 0, 0, 0 };
+    int  sub[4] = { 0, 0, 0, 0 };
+    bool has[4] = { false, false, false, false };
+    int  np     = 0;
+    const char *q   = buf;
+    const char *end = buf + len - 1;
+    if (q < end) {
+        np = 1;
+        while (q < end) {
+            if (isdigit((unsigned char)*q)) {
+                int idx = np - 1;
+                has[idx] = true;
+                if (p[idx] < 10000000) p[idx] = p[idx] * 10 + (*q - '0');
+                q++;
+            } else if (*q == ':') {
+                int idx = np - 1;
+                q++;
+                int val = 0;
+                bool got = false;
+                while (q < end && isdigit((unsigned char)*q)) {
+                    got = true;
+                    if (val < 10000000) val = val * 10 + (*q - '0');
+                    q++;
+                }
+                if (got && !sub[idx]) sub[idx] = val;
+                while (q < end && *q != ';') q++;
+            } else if (*q == ';') {
+                q++;
+                if (np < 4) np++;
+                else while (q < end) q++;
+            } else {
+                return ESC_IGNORE;
+            }
+        }
+    }
+
+    /* Kitty key release event (event type 3): never act on key-up. */
+    if (sub[1] == 3) return ESC_IGNORE;
+
+    int mapped = 0;
+    if (fin >= 'A' && fin <= 'D') {
+        int mod = 1;
+        if (np == 1)      mod = p[0] <= 1 ? 1 : p[0];
+        else if (np >= 2) { if (has[0] && p[0] != 1) return ESC_IGNORE; mod = p[1] ? p[1] : 1; }
+        mapped = esc_arrow_key(fin, esc_mod_bits(mod));
+    } else if (fin == 'H' || fin == 'F') {
+        int mod = 1;
+        if (np == 1)      mod = p[0] <= 1 ? 1 : p[0];
+        else if (np >= 2) { if (has[0] && p[0] != 1) return ESC_IGNORE; mod = p[1] ? p[1] : 1; }
+        if (esc_mod_bits(mod) == 0) mapped = (fin == 'H') ? KEY_HOME : KEY_END;
+    } else if (fin == 'Z') {
+        mapped = KEY_BTAB;
+    } else if (fin == 'I') {
+        if (np >= 2 && p[0] == 1 && (esc_mod_bits(p[1]) & 4)) mapped = KEY_BTAB;
+    } else if (fin >= 'P' && fin <= 'S') {
+        int mod = 1;
+        if (np == 1) {
+            if (p[0] <= 1) mod = 1;
+            else if (fin != 'R') mod = p[0];
+            else return ESC_IGNORE;
+        } else if (np >= 2) {
+            if (has[0] && p[0] != 1) return ESC_IGNORE;
+            mod = p[1] ? p[1] : 1;
+        }
+        int m = esc_mod_bits(mod);
+        int fk = fin - 'P' + 1;
+        if (m == 0)      mapped = KEY_F(fk);
+        else if (m == 1) mapped = KEY_F(fk + 12);
+    } else if (fin == '~') {
+        if (p[0] == 27 && np >= 3) {
+            /* xterm modifyOtherKeys: CSI 27 ; <mod> ; <code> ~ */
+            mapped = esc_decode_codepoint(p[2], 0, p[1] ? p[1] : 1);
+        } else if (np >= 1 && has[0]) {
+            int m = esc_mod_bits((np >= 2 && p[1] > 0) ? p[1] : 1);
+            int fk = 0;
+            switch (p[0]) {
+                case 1: case 7: if (m == 0) mapped = KEY_HOME;  break;
+                case 4: case 8: if (m == 0) mapped = KEY_END;   break;
+                case 2:         if (m == 0) mapped = KEY_IC;    break;
+                case 3:         if (m == 0) mapped = KEY_DC;    break;
+                case 5:         if (m == 0) mapped = KEY_PPAGE; break;
+                case 6:         if (m == 0) mapped = KEY_NPAGE; break;
+                case 11: fk = 1;  break;
+                case 12: fk = 2;  break;
+                case 13: fk = 3;  break;
+                case 14: fk = 4;  break;
+                case 15: fk = 5;  break;
+                case 17: fk = 6;  break;
+                case 18: fk = 7;  break;
+                case 19: fk = 8;  break;
+                case 20: fk = 9;  break;
+                case 21: fk = 10; break;
+                case 23: fk = 11; break;
+                case 24: fk = 12; break;
+                default: break;
+            }
+            if (fk) {
+                if (m == 0)      mapped = KEY_F(fk);
+                else if (m == 1) mapped = KEY_F(fk + 12);
+            }
+        }
+    } else if (fin == 'u' && np >= 1 && has[0]) {
+        mapped = esc_decode_codepoint(p[0], sub[0], (np >= 2 && p[1] > 0) ? p[1] : 1);
+    }
+
+    if (mapped) { *out_key = mapped; return ESC_KEY; }
+    return ESC_IGNORE;
+}
+
+static int esc_decode_ss3(const char *buf, int len, int *out_key) {
+    char fin = buf[len - 1];
+    int mod = 1;
+    if (len > 1) {
+        /* Optional modifier prefix: e.g. O2A, O1;2A, O2P, O1;2P */
+        int p1 = 0, p2 = 0;
+        bool semi = false;
+        for (int i = 0; i < len - 1; i++) {
+            unsigned char c = (unsigned char)buf[i];
+            if (isdigit(c)) {
+                if (!semi) { if (p1 < 10000) p1 = p1 * 10 + (c - '0'); }
+                else       { if (p2 < 10000) p2 = p2 * 10 + (c - '0'); }
+            } else if (c == ';' && !semi) {
+                semi = true;
+            } else {
+                return ESC_IGNORE;
+            }
+        }
+        if (semi) { if (p1 && p1 != 1) return ESC_IGNORE; mod = p2 ? p2 : 1; }
+        else      { mod = p1 <= 1 ? 1 : p1; }
+    }
+    int m = esc_mod_bits(mod);
+    int mapped = 0;
+    if (fin >= 'A' && fin <= 'D') {
+        mapped = esc_arrow_key(fin, m);
+    } else if (fin == 'H' || fin == 'F') {
+        if (m == 0) mapped = (fin == 'H') ? KEY_HOME : KEY_END;
+    } else if (fin >= 'P' && fin <= 'S') {
+        int fk = fin - 'P' + 1;
+        if (m == 0)      mapped = KEY_F(fk);
+        else if (m == 1) mapped = KEY_F(fk + 12);
+    } else if (len == 1) {
+        if (fin == 'M')                 mapped = '\n';
+        else if (fin >= 'p' && fin <= 'y') mapped = '0' + (fin - 'p');
+        else if (fin == 'X')            mapped = '=';
+        else if (fin == 'j')            mapped = '*';
+        else if (fin == 'k')            mapped = '+';
+        else if (fin == 'l')            mapped = ',';
+        else if (fin == 'm')            mapped = '-';
+        else if (fin == 'n')            mapped = '.';
+        else if (fin == 'o')            mapped = '/';
+    }
+    if (mapped) { *out_key = mapped; return ESC_KEY; }
+    return ESC_IGNORE;
+}
+
+static int read_esc_seq(WINDOW *ew, int *out_key, bool in_paste) {
+    wtimeout(ew, 10);
+    int b0 = key_read(ew);
+    if (b0 == ERR) {
+        wtimeout(ew, -1);
+        return ESC_LITERAL;
+    }
+    if (b0 != '[' && b0 != 'O') {
+        wtimeout(ew, -1);
+        ungetch(b0);
+        return ESC_LITERAL;
+    }
+
+    /* Read strictly up to the sequence's final byte (0x40..0x7E) so any
+     * following keystroke (key repeat, pasted text after 200~, ...) stays
+     * intact in the input queue with zero post-sequence timeout. */
+    char buf[64];
+    int  len = 0;
+    bool complete = false;
+    wtimeout(ew, 25);
+
+    while (len < (int)sizeof buf - 1) {
+        int c = key_read(ew);
+        if (c == ERR) break;
+        if (c < 0x20 || c > 0x7E) { ungetch(c); break; }
+        buf[len++] = (char)c;
+        /* Linux console F1-F5: ESC [ [ A .. ESC [ [ E */
+        if (b0 == '[' && len == 1 && c == '[') continue;
+        if (c >= 0x40 && c <= 0x7E) { complete = true; break; }
+    }
+    wtimeout(ew, -1);
+
+    if (!complete) {
+        for (int i = len - 1; i >= 0; i--) ungetch((unsigned char)buf[i]);
+        ungetch(b0);
+        return ESC_LITERAL;
+    }
+    buf[len] = '\0';
+
+    if (b0 == '[') {
+        if (strcmp(buf, "201~") == 0) return ESC_PASTE_END;
+        if (in_paste) {
+            for (int i = len - 1; i >= 0; i--) ungetch((unsigned char)buf[i]);
+            ungetch(b0);
+            return ESC_LITERAL;
+        }
+        if (strcmp(buf, "200~") == 0) return ESC_PASTE_START;
+        return esc_decode_csi(buf, len, out_key);
+    }
+
+    if (in_paste) {
+        for (int i = len - 1; i >= 0; i--) ungetch((unsigned char)buf[i]);
+        ungetch(b0);
+        return ESC_LITERAL;
+    }
+    return esc_decode_ss3(buf, len, out_key);
+}
 
 /* ─── Mouse ────────────────────────────────────────────────────── */
 
@@ -2673,6 +3087,9 @@ void editor_run(const char *initial_file) {
     raw(); noecho();
     keypad(stdscr, TRUE);
     set_escdelay(25);
+#if !defined(_WIN32) && defined(NCURSES_VERSION)
+    term_register_keys();
+#endif
     mouseinterval(0);                       /* a press is a click, no wait */
     /* the mouse in every view (see mouse_event); the terminal's own
      * selection then takes Shift + drag */
@@ -2831,176 +3248,61 @@ void editor_run(const char *initial_file) {
         E_notify[0] = '\0';
 
         if (key == KEY_RESIZE) {
-	#ifdef _WIN32
-    		int nr = 0, nc = 0;
-    		int ok = win_console_size(&nr, &nc);
-    		if (ok) resize_term(nr, nc);   /* force la taille réelle de la fenêtre visible */
-    		else    resize_term(0, 0);
-    		clearok(curscr, TRUE);
-	#else
-    		endwin(); refresh();
-	#endif
-    		layout_windows(); full_redraw(true);
-    		continue;
-	}
+#ifdef _WIN32
+            int nr = 0, nc = 0;
+            int ok = win_console_size(&nr, &nc);
+            if (ok) resize_term(nr, nc);   /* force la taille réelle de la fenêtre visible */
+            else    resize_term(0, 0);
+#endif
+            clearok(curscr, TRUE);
+            layout_windows(); full_redraw(true);
+            continue;
+        }
+
+        if (key == 27) {
+            int r = read_esc_seq(kw, &key, in_paste);
+            if (r == ESC_PASTE_START) {
+                in_paste = true; paste_len = 0;
+                continue;
+            }
+            if (r == ESC_PASTE_END) {
+                if (in_paste) paste_flush(paste_batch, paste_len);
+                in_paste = false; paste_len = 0;
+                full_redraw(true);
+                continue;
+            }
+            if (r == ESC_IGNORE) continue;
+        }
+
+        if (in_paste) {
+            if (key > 0 && key < 256 && paste_len < (int)sizeof(paste_batch) - 1)
+                paste_batch[paste_len++] = (char)key;
+            continue;
+        }
+
+        /* Normalize keypad / terminal-specific aliases across terminfos */
+        switch (key) {
+            case KEY_ENTER:  key = '\n';      break;
+            case KEY_FIND:
+            case KEY_A1:     key = KEY_HOME;  break;
+            case KEY_SELECT:
+            case KEY_C1:     key = KEY_END;   break;
+            case KEY_A3:     key = KEY_PPAGE; break;
+            case KEY_C3:     key = KEY_NPAGE; break;
+            default: break;
+        }
 
         /* Enter closes the output panel (only outside dialogs and menus,
          * where Enter has its own meaning) */
         if (E.out_visible && !E.out_docked && E.mode == MODE_NORMAL && !(E.out_focus && run_active()) &&
-            (key == '\n' || key == '\r' || key == KEY_ENTER)) {
+            (key == '\n' || key == '\r')) {
             E.out_visible = false;
             layout_windows();
             full_redraw(true);
             continue;
         }
-        
-        if (key == 27) {
-            WINDOW *ew = iw ? iw : stdscr;
-            wtimeout(ew, 5);
-            int sq[16]; int sn = 0;
-            while (sn < 16) {
-                int c = key_read(ew);
-                if (c == ERR) break;
-                sq[sn++] = c;
-            }
-            wtimeout(ew, -1);
 
-            bool consumed = false;
-
-            if (sn >= 1 && sq[0] == '[') {
-                if (!consumed && sn >= 2 && sq[1] == 'Z') {
-                    for (int si = sn - 1; si >= 2; si--)
-                        if (sq[si] != ERR) ungetch(sq[si]);
-                    key = KEY_BTAB; consumed = true;
-                }
-                
-                if (!consumed && sn >= 6
-                        && sq[1]=='2' && sq[2]=='7'
-                        && sq[3]==';' && sq[4]=='5' && sq[5]==';') {
-                    int n9 = (sn > 6) ? sq[6] : ERR, ntl = (sn > 7) ? sq[7] : ERR;
-                    if (n9 == '9') {
-                        if (ntl != '~' && ntl != ERR) ungetch(ntl);
-                        key = KEY_BTAB; consumed = true;
-                    }
-                }
-                
-                if (!consumed && sn >= 5
-                        && sq[1]=='1' && sq[2]==';' && sq[3]=='5' && sq[4]=='I') {
-                    for (int si = sn - 1; si >= 5; si--)
-                        if (sq[si] != ERR) ungetch(sq[si]);
-                    key = KEY_BTAB; consumed = true;
-                }
-                
-                if (!consumed && sn >= 5
-                        && sq[1]=='9' && sq[2]==';' && sq[3]=='5' && sq[4]=='u') {
-                    for (int si = sn - 1; si >= 5; si--)
-                        if (sq[si] != ERR) ungetch(sq[si]);
-                    key = KEY_BTAB; consumed = true;
-                }
-                
-                if (!consumed && sn >= 5
-                        && sq[1]=='2' && sq[2]=='0' && sq[3]=='0' && sq[4]=='~') {
-                    in_paste = true; paste_len = 0;
-                    if (sn > 5 && sq[5] != ERR && paste_len < (int)sizeof(paste_batch) - 1)
-                        paste_batch[paste_len++] = (char)sq[5];
-                    for (int si = sn - 1; si >= 6; si--)
-                        if (sq[si] != ERR) ungetch(sq[si]);
-                    consumed = true;
-                    continue;
-                }
-                
-                if (!consumed && sn >= 5
-                        && sq[1]=='2' && sq[2]=='0' && sq[3]=='1' && sq[4]=='~') {
-                    if (in_paste) paste_flush(paste_batch, paste_len);
-                    in_paste = false; paste_len = 0;
-                    for (int si = sn - 1; si >= 5; si--)
-                        if (sq[si] != ERR) ungetch(sq[si]);
-                    consumed = true;
-                    full_redraw(true); continue;
-                }
-                /* F1-F4 under the keyboard protocol: CSI [1;<mod>] P/Q/R/S
-                 * and CSI 13 [;<mod>] ~ for F3 — none of which match the
-                 * terminfo SS3 forms ncurses would otherwise decode. */
-                if (!consumed) {
-                    int last = sn - 1;
-                    while (last > 0 && sq[last] == ERR) last--;
-                    int fk = 0, si = 1, num = 0;
-                    while (si < last && (isdigit(sq[si]) || sq[si] == ';')) si++;
-                    if (si == last) {
-                        for (int di = 1; di < last && isdigit(sq[di]); di++)
-                            num = num * 10 + (sq[di] - '0');
-                        int c = sq[last];
-                        if (c >= 'P' && c <= 'S' && (num == 0 || num == 1))
-                            fk = c - 'P' + 1;
-                        else if (c == '~' && num == 13)
-                            fk = 3;
-                        else if (c == '~' && num == 15)
-                            fk = 5;
-                        else if (c == '~' && num == 17)
-                            fk = 6;
-                    }
-                    if (fk) { key = KEY_F(fk); consumed = true; }
-                }
-                /* CSI <codepoint> [;<modifiers>] u — the shape every
-                 * ambiguous key takes once the protocol above is on.
-                 * modifiers-1 is a bitmask: 1 shift, 2 alt, 4 ctrl. */
-                if (!consumed) {
-                    char seq[17]; int sl = 0;
-                    for (int si = 0; si < sn && sq[si] != ERR; si++)
-                        seq[sl++] = (char)sq[si];
-                    seq[sl] = '\0';
-
-                    if (sl >= 3 && seq[sl - 1] == 'u') {
-                        const char *q = seq + 1;
-                        int cp = 0, mod = 1;
-                        bool has_cp = isdigit((unsigned char)*q);
-                        while (isdigit((unsigned char)*q)) cp = cp * 10 + (*q++ - '0');
-                        if (*q == ':')                       /* alternate key codes */
-                            while (*q && *q != ';' && *q != 'u') q++;
-                        if (*q == ';') {
-                            q++; mod = 0;
-                            while (isdigit((unsigned char)*q)) mod = mod * 10 + (*q++ - '0');
-                            if (mod < 1) mod = 1;
-                            if (*q == ':')                   /* event type (press/repeat) */
-                                while (*q && *q != 'u') q++;
-                        }
-                        if (has_cp && *q == 'u') {
-                            int  m     = mod - 1;
-                            bool shift = (m & 1) != 0;
-                            bool alt   = (m & 2) != 0;
-                            bool ctrl  = (m & 4) != 0;
-                            int  base  = cp;
-                            int  mapped;
-
-                            if (ctrl && isalpha(base))
-                                mapped = tolower(base) & 0x1f;
-                            else if (base == 13)  mapped = '\n';
-                            else if (base == 9)   mapped = shift ? KEY_BTAB : '\t';
-                            else if (base == 27)  mapped = 27;
-                            else if (base == 127) mapped = KEY_BACKSPACE;
-                            else if (!alt && base >= 32 && base < 127)
-                                mapped = shift ? toupper(base) : base;
-                            else
-                                mapped = 0;
-
-                            if (mapped) { key = mapped; consumed = true; }
-                            else        { consumed = true; continue; }
-                        }
-                    }
-                }
-
-                if (!consumed) {
-                    for (int si = sn - 1; si >= 0; si--)
-                        if (sq[si] != ERR) ungetch(sq[si]);
-                }
-            } else {
-                for (int si = sn - 1; si >= 0; si--)
-                    if (sq[si] != ERR) ungetch(sq[si]);
-            }
-            (void)consumed;
-        }
-
-        if (build_tap_pending && !in_paste) {
+        if (build_tap_pending) {
             build_tap_pending = false;
             if (keycfg_translate(key) == ('b' & 0x1f) && E.mode == MODE_NORMAL) {
                 build_menu_open();                  /* ^B ^B */
@@ -3009,12 +3311,6 @@ void editor_run(const char *initial_file) {
             }
             build_and_run();                        /* ^B then another key */
             full_redraw(true);
-        }
-
-        if (in_paste) {
-            if (key != ERR && paste_len < (int)sizeof(paste_batch) - 1)
-                paste_batch[paste_len++] = (char)key;
-            continue;
         }
 
 #ifdef _WIN32

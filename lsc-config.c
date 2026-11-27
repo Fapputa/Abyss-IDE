@@ -498,6 +498,26 @@ int main(void)
     noecho();
     curs_set(0);
     keypad(stdscr, TRUE);
+#if !defined(_WIN32) && defined(NCURSES_VERSION)
+    set_escdelay(25);
+    {
+        static const struct { const char *seq; int code; } map[] = {
+            { "\033[A",    KEY_UP },    { "\033[B",    KEY_DOWN },
+            { "\033[C",    KEY_RIGHT }, { "\033[D",    KEY_LEFT },
+            { "\033OA",    KEY_UP },    { "\033OB",    KEY_DOWN },
+            { "\033OC",    KEY_RIGHT }, { "\033OD",    KEY_LEFT },
+            { "\033[1;1A", KEY_UP },    { "\033[1;1B", KEY_DOWN },
+            { "\033[1;1C", KEY_RIGHT }, { "\033[1;1D", KEY_LEFT },
+            { "\033[5~",   KEY_PPAGE }, { "\033[6~",   KEY_NPAGE },
+            { "\033[H",    KEY_HOME },  { "\033[F",    KEY_END },
+            { "\033OH",    KEY_HOME },  { "\033OF",    KEY_END },
+            { "\033[1~",   KEY_HOME },  { "\033[4~",   KEY_END },
+            { "\033[7~",   KEY_HOME },  { "\033[8~",   KEY_END },
+        };
+        for (size_t i = 0; i < sizeof map / sizeof *map; i++)
+            if (key_defined(map[i].seq) == 0) define_key(map[i].seq, map[i].code);
+    }
+#endif
     
     if (has_colors()) {
         start_color();
